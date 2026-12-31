@@ -102,12 +102,13 @@ test('active key and model are excluded from candidates',()=>{
   const sample=api.sampleCandidates(config(),[active],offered,now,()=>0);
   assert.deepEqual(sample.map(c=>c.project),['b']);
 });
-test('daily exhaustion resets at Korean midnight, active lock survives',()=>{
+test('daily exhaustion resets at Pacific midnight (America/Los_Angeles), active lock survives',()=>{
   const c=config()[0]; const logs=[log('a','실패','2026-09-12','일일')];
   assert.equal(api.statsFor(c,logs,now).daily,true);
-  assert.equal(api.statsFor(c,logs,Date.parse('2026-09-12T14:59:59Z')).daily,true);
-  assert.equal(api.statsFor(c,logs,Date.parse('2026-09-12T15:00:00Z')).daily,false);
-  const afterMidnight=Date.parse('2026-09-12T15:00:00Z');
+  // 2026-09-12 is PDT (UTC-7): 23:59:59 PDT = 2026-09-13T06:59:59Z, 00:00:00 PDT = 2026-09-13T07:00:00Z
+  assert.equal(api.statsFor(c,logs,Date.parse('2026-09-13T06:59:59Z')).daily,true);
+  assert.equal(api.statsFor(c,logs,Date.parse('2026-09-13T07:00:00Z')).daily,false);
+  const afterMidnight=Date.parse('2026-09-13T07:00:00Z');
   const running=log('a','사용중'); running[6]=new Date(afterMidnight).toISOString(); logs.push(running);
   const active=api.statsFor(c,logs,afterMidnight);
   assert.equal(active.busy,true);
@@ -327,4 +328,19 @@ test('request columns migrate safely, resume after interruption and retain coold
   assert.equal(api.statsFor(config()[0],migrated,now).retry,now+60000);
   assert.equal(api.statsFor(config()[0],migrated,now).count,1);
   assert.equal(api.statsFor(config()[0],migrated,now).rpm,1);
+});
+
+test('migrateSettingsSchema skips redundant writes and flush when headers already match',t=>{
+  const previous=global.SpreadsheetApp;
+  t.after(()=>{global.SpreadsheetApp=previous;});
+  let flushes=0, writes=0;
+  global.SpreadsheetApp={flush(){flushes++;}};
+  const headers=['키 별칭','담당자','모델','RPM 한도','RPD 한도','사용 여부','비고','초기 집계일','초기 사용량',''];
+  const source={
+    getLastRow:()=>5,
+    getRange:()=>({getDisplayValues:()=>[headers],setValues:()=>{writes++;}}),
+  };
+  assert.equal(api.migrateSettingsSchema(source),false);
+  assert.equal(writes,0);
+  assert.equal(flushes,0);
 });

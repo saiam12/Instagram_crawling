@@ -604,6 +604,33 @@ class SupervisorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(worker_status["state"], "restart_requested")
         self.assertEqual(worker_status["previous_recovery_error"], "UI unavailable")
 
+    async def test_completed_only_queue_merges_or_quarantines_without_spawning_android_worker(self) -> None:
+        config = replace(self.config, domains=("fashion",), duration_hours=0.5, discovery_hours=0.5, collector_mode="hybrid")
+        dataset_root = self.data_root / ".datasets/fashion"
+        self.write_history("fashion", [
+            {"url": "https://www.instagram.com/reels/existing/", "collection_number": 1, "collected_at": "2026-10-01T00:00:00Z"},
+        ])
+        completed_dir = dataset_root / ".collector/android_metric_queue/completed"
+        completed_dir.mkdir(parents=True)
+        (completed_dir / "stale-orphan.json").write_text(json.dumps({
+            "job_id": "stale-orphan",
+            "kind": "",
+            "completed_at": "2026-10-01T00:00:00Z",
+            "target": {"url": "https://www.instagram.com/reels/missing/", "collected_at": "2026-10-01T00:00:00Z"},
+            "metrics": {"share_count": 3},
+            "status": "collected",
+        }), encoding="utf-8")
+        clock = ManualClock(datetime(2026, 10, 3, tzinfo=timezone.utc))
+
+        async def collect(**kwargs):
+            clock.current += timedelta(minutes=30)
+            return 0
+
+        invoke = AsyncMock(side_effect=collect)
+        self.assertEqual(await run_fashion_beauty_collection(config, invoke=invoke, clock=clock), 0)
+        self.start_android_worker.assert_not_called()
+        self.assertTrue((dataset_root / ".collector/android_metric_queue/unmatched_completed/stale-orphan.json").is_file())
+
     def setUp(self) -> None:
         worker_patch = patch("src.reels.fashion_beauty_collection.start_android_metric_worker", create=True)
         self.start_android_worker = worker_patch.start()

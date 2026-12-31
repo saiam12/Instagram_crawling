@@ -24,6 +24,26 @@ def motion():
 
 
 class GuideVideoTests(unittest.TestCase):
+    def test_pan_rotates_in_place_and_zoom_narrows_the_same_optical_axis(self):
+        from camera_guide import camera_geometry, project_capture
+        base=motion()['scenes'][0]['framing']
+        first=camera_geometry(dict(base,movement='pan_right'),0,1,progress=0)
+        last=camera_geometry(dict(base,movement='pan_right'),0,1,progress=1)
+        self.assertEqual(first['camera'],last['camera'])
+        self.assertLess(first['forward'][0],last['forward'][0])
+        self.assertGreater(project_capture(first,(.65,.5,.1))[0],
+                           project_capture(last,(.65,.5,.1))[0])
+        wide=camera_geometry(dict(base,movement='zoom_in'),0,1)
+        tight=camera_geometry(dict(base,movement='zoom_in'),.1,.8,progress=1)
+        self.assertEqual(wide['camera'],tight['camera'])
+        self.assertEqual(wide['forward'],tight['forward'])
+        point=(.75,.5,.1)
+        self.assertGreater(project_capture(tight,point)[0],project_capture(wide,point)[0])
+        for corner, expected in zip(tight['corners'],((0,1),(1,1),(1,0),(0,0))):
+            x,y,_=project_capture(tight,corner)
+            self.assertAlmostEqual(x,expected[0])
+            self.assertAlmostEqual(y,expected[1])
+
     def test_camera_diagram_includes_both_people_and_aims_at_group_center(self):
         from PIL import Image,ImageFont
         import camera_guide
@@ -90,7 +110,7 @@ class GuideVideoTests(unittest.TestCase):
         self.assertLess(widths[1],widths[0]*.8)
         self.assertIsNotNone(ImageChops.difference(frames[0],frames[2]).getbbox())
 
-    def test_setup_shows_off_camera_body_without_changing_source_crop(self):
+    def test_shot_uses_camera_projection_without_changing_source_crop(self):
         from PIL import Image,ImageFont
         scene=motion()['scenes'][0]
         scene['framing'].update(shot_size='torso',aspect='landscape',body_crop=[.23,.55])
@@ -98,9 +118,13 @@ class GuideVideoTests(unittest.TestCase):
         scene['products']=[]
         original=json.dumps(scene,sort_keys=True)
         image=Image.new('RGB',(guides.WIDTH,guides.HEIGHT),'white')
-        guides.draw_setup(image,scene,.5,ImageFont.load_default())
-        # Legs outside the torso capture remain visible in the context stage.
-        self.assertNotEqual(image.getpixel((250,490)),(255,255,255))
+        framing,box,top,span=guides.shot_frame(scene,.5)
+        geometry=guides.camera_geometry(framing,top,span,progress=.5)
+        with patch.object(guides,'draw_mannequin') as render:
+            guides.draw_shot(image,scene,.5,ImageFont.load_default(),geometry)
+        project=render.call_args.kwargs['projector']
+        self.assertLess(project((0,.08,0))[1],0)
+        self.assertGreater(project((0,.98,0))[1],box[3]-box[1])
         self.assertEqual(json.dumps(scene,sort_keys=True),original)
 
     def test_camera_follows_each_source_scene_and_face_rule_keeps_legs(self):
@@ -191,6 +215,33 @@ class GuideVideoTests(unittest.TestCase):
         self.assertNotIn('secret failure',str(result))
         self.assertEqual(len(request.call_args_list[0].args[0]['references'][0]['scene_details']),1)
 
+    def test_only_failed_variant_retries_with_a_new_reservation(self):
+        references = [{'reference_id':f'R{i}','scene_details':[{'scene_number':1}]} for i in range(1,7)]
+        attempts = {}
+        def generate(variant, *args, reservation):
+            index = variant['index']
+            attempts.setdefault(index, []).append(reservation)
+            if index == 2 and len(attempts[index]) == 1:
+                response = guides.requests.Response()
+                response.status_code = 503
+                response.raise_for_status()
+            if index == 4:
+                raise guides.requests.ReadTimeout()
+            if index == 5:
+                raise guides.InvalidGuidePlan('invalid timeline')
+            if index == 6:
+                response = guides.requests.Response()
+                response.status_code = 403
+                response.raise_for_status()
+            return {'state':'completed','index':index,'mode':variant['mode']}
+        with tempfile.TemporaryDirectory() as folder, patch.object(guides,'VideoPool',side_effect=lambda **kw: Mock()), patch.object(guides,'generate_one',side_effect=generate), patch('time.sleep'):
+            result=guides.generate_videos({}, {}, references,folder)
+        self.assertEqual([len(attempts[i]) for i in range(1,7)],[1,2,1,1,2,1])
+        self.assertIsNot(attempts[2][0][0],attempts[2][1][0])
+        self.assertEqual(result['completed'],3)
+        self.assertEqual(result['videos'][3]['state'],'failed')
+        self.assertIn('한 번 더',result['videos'][4]['message'])
+
     def test_motion_validation_rejects_bad_timing_and_unknown_sources(self):
         self.assertEqual(guides.validate(motion(),{'R1'}),motion())
         for invalid in ('timing','position','reference'):
@@ -206,7 +257,7 @@ class GuideVideoTests(unittest.TestCase):
             result=guides.render_response(json.dumps(motion()),'incomplete',variant,Path(folder),'a'*32)
             self.assertIn('warning',result)
             invalid=motion(); invalid['scenes'][-1]['end_second']=4
-            with self.assertRaises(ValueError): guides.render_response(json.dumps(invalid),'incomplete',variant,Path(folder),'b'*32)
+            with self.assertRaises(guides.InvalidGuidePlan): guides.render_response(json.dumps(invalid),'incomplete',variant,Path(folder),'b'*32)
 
     def test_actual_encoder_produces_playable_mp4_with_multiple_frames(self):
         with tempfile.TemporaryDirectory() as folder:

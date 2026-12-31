@@ -12,6 +12,7 @@ import math
 import os
 import re
 import tempfile
+import time
 import zipfile
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
@@ -681,7 +682,14 @@ def write_xlsx_workbook(destination: Path, sheets: list[tuple[str, list[list[str
             )
             for index, (_, rows) in enumerate(sheets, start=1):
                 archive.writestr(f"xl/worksheets/sheet{index}.xml", _xlsx_worksheet_xml(rows))
-        os.replace(temporary, destination)
+        for attempt in range(1, 5):
+            try:
+                os.replace(temporary, destination)
+                break
+            except PermissionError:
+                if attempt >= 4:
+                    raise
+                time.sleep(0.05 * attempt)
         temporary = None
     finally:
         if temporary and temporary.exists():

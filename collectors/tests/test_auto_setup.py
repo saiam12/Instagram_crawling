@@ -27,18 +27,26 @@ class AutoSetupTests(unittest.TestCase):
             "sys.exit(int(os.environ.get('COLLECTOR_TEST_EXIT', '0')))\n", encoding="utf-8")
         wheels = self.root / "wheels"
         wheels.mkdir()
-        with zipfile.ZipFile(wheels / "playwright-1.99.0-py3-none-any.whl", "w") as wheel:
-            for name, content in {
-                "playwright/__init__.py": "",
-                "playwright/sync_api.py": "",
-                "playwright/async_api.py": "",
-                "playwright-1.99.0.dist-info/METADATA":
-                    "Metadata-Version: 2.1\nName: playwright\nVersion: 1.99.0\n",
-                "playwright-1.99.0.dist-info/WHEEL":
-                    "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
-                "playwright-1.99.0.dist-info/RECORD": "",
-            }.items():
-                wheel.writestr(name, content)
+        mock_packages = [
+            ("playwright", "1.99.0", ("playwright/__init__.py", "playwright/sync_api.py", "playwright/async_api.py")),
+            ("yt_dlp", "2025.1.0", ("yt_dlp/__init__.py",)),
+            ("requests", "2.99.0", ("requests/__init__.py",)),
+            ("httpx", "0.28.0", ("httpx/__init__.py",)),
+            ("google_genai", "1.99.0", ("google/__init__.py", "google/genai/__init__.py")),
+            ("pydantic", "2.99.0", ("pydantic/__init__.py",)),
+            ("python_dotenv", "1.99.0", ("dotenv/__init__.py",)),
+            ("tzdata", "2025.1", ("tzdata/__init__.py",)),
+            ("openpyxl", "3.1.9", ("openpyxl/__init__.py",)),
+        ]
+        for pkg_name, pkg_ver, pkg_files in mock_packages:
+            dist = f"{pkg_name}-{pkg_ver}.dist-info"
+            meta_name = pkg_name.replace("_", "-")
+            with zipfile.ZipFile(wheels / f"{pkg_name}-{pkg_ver}-py3-none-any.whl", "w") as wheel:
+                for file_path in pkg_files:
+                    wheel.writestr(file_path, "")
+                wheel.writestr(f"{dist}/METADATA", f"Metadata-Version: 2.1\nName: {meta_name}\nVersion: {pkg_ver}\n")
+                wheel.writestr(f"{dist}/WHEEL", "Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
+                wheel.writestr(f"{dist}/RECORD", "")
         self.env = {**os.environ, "PIP_NO_INDEX": "1", "PIP_FIND_LINKS": wheels.as_uri(),
                     "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PYTHONPATH": "unrelated-path",
                     "COLLECTOR_TEST_ROOT": str(self.root)}
@@ -48,7 +56,7 @@ class AutoSetupTests(unittest.TestCase):
     def run_shell(self, *arguments):
         return subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", *arguments],
-            cwd=self.root.parent, env=self.env, capture_output=True, text=True, timeout=90,
+            cwd=self.root.parent, env=self.env, capture_output=True, text=True, errors="replace", timeout=90,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
 

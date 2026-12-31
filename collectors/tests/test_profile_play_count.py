@@ -861,3 +861,112 @@ class ProfilePlayCountTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], "success")
         self.assertFalse(any(call.kwargs.get("timeout") == browser.PROFILE_REEL_VIEW_RESPONSE_GRACE_SECONDS for call in wait_mock.await_args_list))
         tail.assert_not_awaited()
+
+    async def test_profile_scroll_stops_early_after_pinned_and_six_older_cards(self):
+        cards = [f"pin{i}" for i in range(3)] + [f"old{i}" for i in range(6)]
+        page = SimpleNamespace(
+            url="https://www.instagram.com/author/",
+            on=Mock(), remove_listener=Mock(), goto=AsyncMock(return_value=None),
+            wait_for_timeout=AsyncMock(), mouse=SimpleNamespace(wheel=AsyncMock()),
+            evaluate=AsyncMock(return_value=[0, 0, 1000, cards]),
+        )
+
+        async def embedded(_page, metadata, **_kwargs):
+            for code in cards[:3]:
+                metadata[code] = {"username": "author", "uploadedAt": "2024-01-01T00:00:00Z"}
+            for i, code in enumerate(cards[3:]):
+                metadata[code] = {"username": "author", "uploadedAt": f"2026-12-1{9 - i}T00:00:00Z"}
+
+        report = {}
+        with (
+            patch.object(browser, "collect_embedded_reel_metadata", side_effect=embedded),
+            patch.object(browser, "PROFILE_REEL_VIEW_PAGE_ATTEMPTS", 1),
+        ):
+            counts = await browser.read_profile_reel_view_counts(
+                page,
+                "author",
+                {"target"},
+                lookup_report=report,
+                target_uploaded_at={"target": "2026-12-24T00:00:00Z"},
+            )
+        self.assertEqual(counts, {})
+        self.assertEqual(report.get("stop_reason"), "passed_target_uploaded_at")
+        page.mouse.wheel.assert_not_awaited()
+
+    async def test_pinned_and_trial_older_cards_do_not_abort_before_six_streak(self):
+        state = {"scrolls": 0}
+        # Top 3 pinned old + 2 graduated trial old + 1 newer reset card -> streak is only 2 (< 6), so keep scrolling!
+        initial_cards = ["pin0", "pin1", "pin2", "trial0", "trial1", "recent0"]
+
+        async def scroll(*_args):
+            state["scrolls"] += 1
+
+        async def scroll_state(*_args):
+            codes = list(initial_cards)
+            if state["scrolls"] >= 1:
+                codes.append("target")
+            return [0, 0, 1000, codes]
+
+        async def embedded(_page, metadata, **_kwargs):
+            for code in ("pin0", "pin1", "pin2", "trial0", "trial1"):
+                metadata[code] = {"username": "author", "uploadedAt": "2025-01-01T00:00:00Z"}
+            metadata["recent0"] = {"username": "author", "uploadedAt": "2026-12-25T00:00:00Z"}
+            if state["scrolls"] >= 1:
+                metadata["target"] = {
+                    "username": "author",
+                    "uploadedAt": "2026-12-24T00:00:00Z",
+                    "viewCount": 12345,
+                    "viewSourceField": "play_count",
+                }
+
+        page = SimpleNamespace(
+            url="https://www.instagram.com/author/",
+            on=Mock(), remove_listener=Mock(), goto=AsyncMock(return_value=None),
+            evaluate=AsyncMock(return_value=[]),
+            wait_for_timeout=AsyncMock(), mouse=SimpleNamespace(wheel=AsyncMock(side_effect=scroll)),
+        )
+        report = {}
+        with (
+            patch.object(browser, "profile_reel_scroll_state", side_effect=scroll_state),
+            patch.object(browser, "collect_embedded_reel_metadata", side_effect=embedded),
+            patch.object(browser, "read_exact_profile_grid_counts", AsyncMock(return_value={})),
+        ):
+            counts = await browser.read_profile_reel_view_counts(
+                page,
+                "author",
+                {"target"},
+                lookup_report=report,
+                target_uploaded_at={"target": "2026-12-24T00:00:00Z"},
+            )
+        self.assertEqual(counts, {"target": 12345})
+        self.assertEqual(report.get("stop_reason"), "complete")
+
+    async def test_passed_target_uploaded_at_marks_retry_exhausted_and_queues_android(self):
+        row = self.row(uploaded_at="2026-12-24T00:00:00Z", video_duration_seconds=12.5)
+        with tempfile.TemporaryDirectory() as directory:
+            csv_dir = Path(directory) / ".collector"
+            csv_dir.mkdir(parents=True, exist_ok=True)
+            store = self.store([row])
+            store.csv_path = csv_dir / "reels_history_active.csv"
+            enrich = browser.ProfileReelViewEnricher(store, android_fallback=True)
+            enrich.track(row)
+
+            captured_kwargs = {}
+
+            async def lookup(*args, **kwargs):
+                captured_kwargs.update(kwargs)
+                kwargs["lookup_report"]["stop_reason"] = "passed_target_uploaded_at"
+                return {}
+
+            profile = {"status": "success", "followerCount": 100, "sourceField": "profile_header_text"}
+            with (
+                patch.object(browser, "read_profile_reel_view_counts", side_effect=lookup),
+                patch.object(browser, "enqueue_android_view_count_job", return_value="job-1") as enqueue,
+                patch.object(browser, "start_android_metric_worker"),
+            ):
+                await enrich(object(), {"username": "author", "userId": "1"}, profile)
+
+            self.assertEqual(captured_kwargs.get("target_uploaded_at"), {"target": "2026-12-24T00:00:00Z"})
+            self.assertTrue(profile.get("profileReelViewRetryExhausted"))
+            self.assertTrue(profile.get("profileReelViewFallbackQueued"))
+            enqueue.assert_called_once()

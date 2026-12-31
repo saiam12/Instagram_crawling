@@ -28,6 +28,7 @@ PROJECT = BASE.parents[1]
 ANALYZER = PROJECT / "analyzers"
 DATASET_ID = "data/collector/reel_analysis.json"
 DATASET_FILE = PROJECT / "collectors" / DATASET_ID
+RETRIEVAL_TIMEOUT_SECONDS = 120
 BRIEF_FIELDS = {"product": "제품", "target": "타겟", "purpose": "목적"}
 OPTIONAL_BRIEF_FIELDS = {"selling_point": "핵심 소구점", "production_constraints": "제작 조건"}
 METRICS = ("view_count", "like_count", "comment_count", "share_count", "repost_count", "saved_count", "follower_count")
@@ -115,6 +116,29 @@ def record_time(row):
         return 0
 
 
+_EXPORT_ROWS_CACHE: dict[str, tuple[tuple[int, int], str, list[dict]]] = {}
+_CORPUS_CACHE: dict[str, tuple[tuple, tuple[list[dict], list[str], list[str]]]] = {}
+_BM25_COUNTER_CACHE: dict[tuple[str, str, str, str], collections.Counter] = {}
+_METRICS_CACHE_LOCK = threading.Lock()
+
+
+def _file_sig(path: Path) -> tuple[int | None, int | None]:
+    try:
+        st = path.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (None, None)
+
+
+def _metrics_roots_signature(root: Path) -> tuple:
+    roots = [root, root / '.datasets' / 'fashion', root.parent / 'refresh']
+    sig = []
+    for directory in roots:
+        for name in ('reels.json', 'users.json', 'reels.xlsx'):
+            sig.append((str(directory / name), *_file_sig(directory / name)))
+    return tuple(sig)
+
+
 def collected_metrics(reel_ids, data_root=None):
     """Read existing exports only; never rewrite analysis or collector history."""
     root=Path(data_root) if data_root is not None else DATASET_FILE.parent
@@ -123,7 +147,17 @@ def collected_metrics(reel_ids, data_root=None):
     def read(path, excel=False):
         if not path.is_file(): return []
         try:
-            if path.stat().st_size>32*1024*1024: raise ValueError('size')
+            st = path.stat()
+            if st.st_size>32*1024*1024: raise ValueError('size')
+            file_sig = (st.st_mtime_ns, st.st_size)
+            try: label=path.relative_to(PROJECT).as_posix()
+            except ValueError: label=path.name
+            cache_key = f"{path.resolve()}|{label}|{int(excel)}"
+            with _METRICS_CACHE_LOCK:
+                cached = _EXPORT_ROWS_CACHE.get(cache_key)
+                if cached is not None and cached[0] == file_sig:
+                    sources.append(cached[1])
+                    return cached[2]
             raw=path.read_bytes()
             if excel:
                 try: from .visualization_data import read_visualization_file
@@ -132,10 +166,13 @@ def collected_metrics(reel_ids, data_root=None):
             else:
                 rows=json.loads(raw.decode('utf-8-sig'))
                 if not isinstance(rows,list): raise ValueError('rows')
-            try: label=path.relative_to(PROJECT).as_posix()
-            except ValueError: label=path.name
+            tagged = [{**row,'_metric_source':label} for row in rows[:100000] if isinstance(row,dict)]
+            with _METRICS_CACHE_LOCK:
+                if len(_EXPORT_ROWS_CACHE) >= 32:
+                    _EXPORT_ROWS_CACHE.clear()
+                _EXPORT_ROWS_CACHE[cache_key] = (file_sig, label, tagged)
             sources.append(label)
-            return [{**row,'_metric_source':label} for row in rows[:100000] if isinstance(row,dict)]
+            return tagged
         except (OSError,ValueError,UnicodeError):
             warnings.append(f'{path.name} 수집 지표를 읽지 못했습니다.')
             return []
@@ -148,6 +185,9 @@ def collected_metrics(reel_ids, data_root=None):
             if username and (username not in users or record_time(row)>record_time(users[username])):users[username]=row
     if reel_ids-latest.keys():
         for directory in roots:
+            # Only fall back to XLSX when reels.json is absent in that directory.
+            if (directory/'reels.json').is_file():
+                continue
             for row in read(directory/'reels.xlsx',excel=True):
                 key=reel_id(row.get('url'))
                 if key in reel_ids and (key not in latest or record_time(row)>record_time(latest[key])): latest[key]=row
@@ -172,17 +212,56 @@ def metric_projection(record, snapshot, users):
             "follower_source":follower_source,"follower_collected_at":follower_time}
 
 
-def corpus():
+def _doc_word_counter(doc: dict) -> collections.Counter:
+    cache_key = (
+        str(doc.get("reel_id", "")),
+        str(doc.get("analyzed_at", "")),
+        str(doc.get("title", "")),
+        str(doc.get("hashtags", "")),
+    )
+    if cache_key[0]:
+        cached = _BM25_COUNTER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    counter = collections.Counter(words(" ".join([doc["title"], doc["hashtags"], *doc["analysis"].values()])))
+    if cache_key[0]:
+        if len(_BM25_COUNTER_CACHE) >= 10000:
+            _BM25_COUNTER_CACHE.clear()
+        _BM25_COUNTER_CACHE[cache_key] = counter
+    return counter
+
+
+def corpus(dataset_file: Path | None = None):
+    target_file = Path(dataset_file) if dataset_file is not None else DATASET_FILE
+    overrides_root = target_file.parent / ".datasets" / "fashion"
+    if not overrides_root.is_dir():
+        overrides_root = target_file.parent
+    corpus_sig = (
+        str(PROJECT),
+        *_file_sig(target_file),
+        *_file_sig(target_file.parent / ".collector" / "korean_overrides.json"),
+        *_file_sig(target_file.parent / ".collector" / "account_countries.json"),
+        *_file_sig(overrides_root / ".collector" / "korean_overrides.json"),
+        *_file_sig(overrides_root / ".collector" / "account_countries.json"),
+        _metrics_roots_signature(target_file.parent),
+    )
+    cache_key = str(target_file.resolve())
+    if corpus_sig[1] is not None:
+        with _METRICS_CACHE_LOCK:
+            cached = _CORPUS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == corpus_sig:
+                docs, srcs, warns = cached[1]
+                return [dict(d) for d in docs], list(srcs), list(warns)
     try:
-        if DATASET_FILE.stat().st_size > 32 * 1024 * 1024:
+        if target_file.stat().st_size > 32 * 1024 * 1024:
             raise ValueError("분석 파일은 32 MiB 이하여야 합니다.")
-        data = json.loads(DATASET_FILE.read_text(encoding="utf-8-sig"))
+        data = json.loads(target_file.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         raise ValueError("collectors/data/collector/reel_analysis.json을 읽지 못했습니다. 파일 경로와 JSON 형식을 확인하세요.") from None
     if not isinstance(data, list):
         raise ValueError("분석 데이터셋은 JSON 배열이어야 합니다.")
     analyses, warnings = {}, []
-    classified = apply_korean_overrides([row for row in data[-10000:] if isinstance(row,dict)],DATASET_FILE.parent)
+    classified = apply_korean_overrides([row for row in data[-10000:] if isinstance(row,dict)],target_file.parent)
     for record in reversed(classified):
         if not isinstance(record, dict) or not isinstance(record.get("analysis"), dict) or not record["analysis"]:
             continue
@@ -194,7 +273,7 @@ def corpus():
     keys = list(analyses)
     if len(keys) > 5000:
         warnings.append("검색 부하를 줄이기 위해 지정 분석 파일 중 최대 5,000개 릴스를 사용합니다.")
-    collected,users,metric_sources,metric_warnings=collected_metrics(set(keys[:5000]))
+    collected,users,metric_sources,metric_warnings=collected_metrics(set(keys[:5000]), target_file.parent)
     warnings.extend(metric_warnings)
     for key in keys[:5000]:
         record = analyses[key]
@@ -219,8 +298,18 @@ def corpus():
                 "analyzed_at": text(record.get("analyzed_at", ""), 50), "analysis": selected,
                 "video_duration_seconds": duration if duration_source else None, "duration_source": duration_source}
         if item["title"] or selected:
+            _doc_word_counter(item)
             documents.append(item)
-    return documents, [DATASET_FILE.relative_to(PROJECT).as_posix(),*metric_sources], warnings
+    try:
+        source_label = target_file.relative_to(PROJECT).as_posix()
+    except ValueError:
+        source_label = target_file.as_posix()
+    sources_list = [source_label, *metric_sources]
+    with _METRICS_CACHE_LOCK:
+        if len(_CORPUS_CACHE) >= 8:
+            _CORPUS_CACHE.clear()
+        _CORPUS_CACHE[cache_key] = (corpus_sig, ([dict(d) for d in documents], list(sources_list), list(warnings)))
+    return documents, sources_list, warnings
 
 
 def retrieve(documents, brief, limit=6):
@@ -231,7 +320,7 @@ def retrieve(documents, brief, limit=6):
         if any((term in query.casefold() if re.search("[가-힣]", term) else re.search(r"\b" + re.escape(term) + r"\b", query.casefold())) for term in group):
             expanded.extend(group)
     query_terms = set(words(" ".join(expanded)))
-    counters = [collections.Counter(words(" ".join([d["title"], d["hashtags"], *d["analysis"].values()]))) for d in documents]
+    counters = [_doc_word_counter(d) for d in documents]
     frequencies = collections.Counter(term for counter in counters for term in counter if term in query_terms)
     average = sum(sum(counter.values()) for counter in counters) / max(1, len(counters)) or 1
     ranked = []
@@ -293,20 +382,58 @@ def rank_followers(references, brief, limit=6):
 
 
 class Recommendations:
-    def __init__(self):
+    def __init__(self, data_root: Path | None = None, jobs_dir: Path | None = None):
         self.lock = threading.RLock()
         self.searches = {}
         self.jobs = {}
         self.running = False
         self.config_cache = (0, {})
+        self.data_root = Path(data_root).resolve() if data_root is not None else None
+        self.jobs_dir = Path(jobs_dir).resolve() if jobs_dir is not None else None
 
-    @staticmethod
-    def dataset():
-        return {"id": DATASET_ID, "label": DATASET_FILE.name,
-                "path": DATASET_FILE.relative_to(PROJECT).as_posix(), "available": DATASET_FILE.is_file()}
+    @property
+    def dataset_file(self) -> Path:
+        if self.data_root is not None:
+            candidate = self.data_root / "reel_analysis.json"
+            if candidate.is_file() or not DATASET_FILE.is_file():
+                return candidate
+        return DATASET_FILE
+
+    @property
+    def dataset_id(self) -> str:
+        target = self.dataset_file
+        collectors_root = PROJECT / "collectors"
+        try:
+            return target.relative_to(collectors_root).as_posix()
+        except ValueError:
+            return DATASET_ID
+
+    def dataset(self):
+        target = self.dataset_file
+        try:
+            rel_path = target.relative_to(PROJECT).as_posix()
+        except ValueError:
+            rel_path = target.as_posix()
+        return {"id": self.dataset_id, "label": target.name,
+                "path": rel_path, "available": target.is_file()}
+
+    def _analyzer_executable(self) -> Path:
+        return ANALYZER / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+
+    def _persist_job(self, job_data: dict) -> None:
+        if self.jobs_dir is None:
+            return
+        try:
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            target = self.jobs_dir / f"{job_data['id']}.json"
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(job_data, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError:
+            pass
 
     def worker(self, payload=None, status=False, guide_cache=False, retrieval=False):
-        executable = ANALYZER / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        executable = self._analyzer_executable()
         if not executable.is_file():
             raise ValueError("Analyzer Python 환경이 없습니다. analyzers/README.md의 설치 절차를 진행하세요.")
         command = [str(executable), "-B", str(BASE / "backend" / "gemini_recommend.py")]
@@ -316,9 +443,10 @@ class Recommendations:
             command.append("--guide-cache")
         if retrieval:
             command.append("--retrieve")
+        timeout_sec = RETRIEVAL_TIMEOUT_SECONDS if retrieval else 15 if status or guide_cache else 900
         try:
             process = subprocess.run(command, input=json.dumps(payload, ensure_ascii=False) if payload else "",
-                                     capture_output=True, encoding="utf-8", errors="replace", timeout=3600 if retrieval else 15 if status or guide_cache else 900,
+                                     capture_output=True, encoding="utf-8", errors="replace", timeout=timeout_sec,
                                      cwd=ANALYZER, env={**os.environ, "PYTHONIOENCODING": "utf-8"},
                                      creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
             result = json.loads(process.stdout)
@@ -353,7 +481,13 @@ class Recommendations:
         path=self.video(filename).with_suffix('.video.json')
         if not path.is_file() or path.stat().st_size > 2*1024*1024:
             raise ValueError('저장된 영상의 장면 구성을 확인하지 못했습니다.')
-        metadata=json.loads(path.read_text(encoding='utf-8'))['metadata']
+        try:
+            parsed = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            raise ValueError('저장된 영상의 장면 구성 JSON을 읽지 못했습니다.') from None
+        metadata = parsed.get('metadata') if isinstance(parsed, dict) else None
+        if not isinstance(metadata, dict):
+            raise ValueError('저장된 영상의 장면 구성 메타데이터가 없습니다.')
         if metadata.get('filename') != filename:
             raise ValueError('영상과 장면 구성 정보가 일치하지 않습니다.')
         fields=('state','index','mode','filename','title','duration_seconds','reference_ids','features','scenes','warning')
@@ -371,21 +505,23 @@ class Recommendations:
             return result
 
     def search(self, payload):
-        if payload.get("dataset") != DATASET_ID:
+        active_dataset_id = self.dataset_id
+        if payload.get("dataset") not in {active_dataset_id, DATASET_ID}:
             raise ValueError("참고 데이터셋이 변경됐습니다. 화면을 새로고침하세요.")
         brief = brief_values(payload.get("brief"))
         country = payload.get("country","all")
         if not isinstance(country,str):
             raise ValueError('참고 사례 구분을 확인하세요.')
         country = korean_selection(country)
-        documents, sources, warnings = corpus()
+        documents, sources, warnings = corpus(self.dataset_file) if self.data_root is not None else corpus()
         total_corpus_count = len(documents)
         documents = [document for document in documents if matches_korean(document,country)]
         references = retrieve(documents, brief,limit=len(documents))
         method, embedding = "bm25", {}
         if documents:
             try:
-                embedding = self.worker({"documents": documents, "brief": brief}, retrieval=True)
+                worker_documents = [{k: v for k, v in doc.items() if k != "scene_details"} for doc in documents]
+                embedding = self.worker({"documents": worker_documents, "brief": brief}, retrieval=True)
                 references = hybrid_retrieve(documents, brief, embedding["semantic"],limit=len(documents))
                 method = "hybrid"
             except Exception:
@@ -393,7 +529,7 @@ class Recommendations:
         references=rank_followers(references,brief)
         if 'follower_count' in brief and references and not any('follower_count' in item.get('metrics',{}) for item in references):
             warnings.append('이 조건의 참고 사례에는 수집된 팔로워 수가 없어 계정 규모를 비교하지 못했습니다. 내용 검색 결과를 표시합니다.')
-        result = {"id": secrets.token_urlsafe(18), "brief": brief, "dataset": DATASET_ID,
+        result = {"id": secrets.token_urlsafe(18), "brief": brief, "dataset": active_dataset_id,
                   "metric_coverage":{"collected":sum(bool(item.get('metrics')) for item in documents),"total":len(documents)},
                   "country":country,"total_corpus_count":total_corpus_count,
                   "search_method": method, "embedding_model": embedding.get("model") if method == "hybrid" else None,
@@ -429,6 +565,7 @@ class Recommendations:
                 self.jobs.pop(next(iter(self.jobs)))
             job = {"id": request_id, "search_id": search_id, "state": "running", "created_at": time.time()}
             self.jobs[request_id] = job
+            self._persist_job(job)
             self.running = True
             threading.Thread(target=self._generate, args=(request_id, search), daemon=True).start()
             return dict(job)
@@ -441,14 +578,28 @@ class Recommendations:
             patch = {"state": "failed", "error": str(error)}
         except Exception:
             # Never return raw SDK exceptions, request URLs, pool tokens or keys.
-            patch = {"state": "failed", "error": "생성하지 못했습니다. Analyzer 의존성·시트 풀 설정·사용 한도를 확인하고 다시 시도하세요. 자동 재전송은 하지 않았습니다."}
+            patch = {"state": "failed", "error": "생성하지 못했습니다. Analyzer 의존성·시트 풀 설정·사용 한도를 확인하세요."}
         with self.lock:
             self.jobs[request_id].update(patch)
+            if "id" in self.jobs[request_id]:
+                self._persist_job(self.jobs[request_id])
             self.running = False
 
     def job(self, request_id):
+        if not isinstance(request_id, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", request_id):
+            raise ValueError("작업이 없거나 모니터가 재시작됐습니다. 사례를 다시 검색하세요.")
         with self.lock:
             job = self.jobs.get(request_id)
+            if not job and self.jobs_dir is not None:
+                persisted = self.jobs_dir / f"{request_id}.json"
+                if persisted.is_file():
+                    try:
+                        loaded = json.loads(persisted.read_text(encoding="utf-8"))
+                        if isinstance(loaded, dict) and loaded.get("id") == request_id:
+                            self.jobs[request_id] = loaded
+                            job = loaded
+                    except (OSError, ValueError):
+                        pass
             if not job:
                 raise ValueError("작업이 없거나 모니터가 재시작됐습니다. 사례를 다시 검색하세요.")
             return dict(job)

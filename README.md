@@ -37,8 +37,25 @@ AVD 선택, Python 경로 지정, Gemini 분석 설치는 [수집기 설치 안�
 설치·로그인·API 키 발급은 각자 진행해야 하며, 다른 사람의 `.venv`, 브라우저 프로필,
 쿠키, `.env`를 복사해 공유하지 않습니다.
 
-Android를 처음 준비한다면 [Android Studio 설치 및 에뮬레이터 설정](collectors/README.md#3-android-studio-설치-및-hybrid-준비)을
-순서대로 진행하세요. SDK 설치, Pixel 8 이외의 AVD 선택, Instagram 로그인, ADB 연결 확인과 실행 명령을 안내합니다.
+Android를 처음 준비한다면 아래 요약 순서 또는 [Android Studio 설치 및 에뮬레이터 상세 설정](collectors/README.md#3-android-studio-설치-및-hybrid-준비)을
+순서대로 진행하세요. 실제 Android 휴대폰을 USB 디버깅으로 연결해 사용하는 경우에는 에뮬레이터 생성 없이 `--android-device-id <SERIAL>`로 실행할 수 있습니다.
+
+### Android 에뮬레이터 초기 세팅 (`hybrid` 수집 시)
+
+1. **필수 도구 설치**: [Android Studio](https://developer.android.com/studio)(기본 Standard 설치 — `Platform-Tools`, `Android Emulator`, `Build-Tools` 포함)와 [Node.js 24 이상](https://nodejs.org/en/download)을 설치합니다.
+2. **가상 기기(AVD) 생성**: Android Studio의 **Virtual Device Manager → Create Virtual Device**에서 Play Store가 포함된 Phone 기기를 만들고 다음 권장값을 설정합니다.
+   - **기기 프로필**: **Small Phone (720×1280)** 등 Play Store 지원 저해상도 기기 권장 (고해상도 대비 CPU·메모리 부하 감소)
+   - **`Device` 탭**: **`API 34 "UpsideDownCake"; Android 14.0`**, Services **`Google Play Store`**, **`Google Play Intel x86_64 Atom System Image`** 선택 (`16 KB Page Size` 및 Preview/Canary 이미지 제외)
+   - **`Additional settings` 탭**: `Default boot: Cold`, `Internal storage: 16 GB 이상 (권장 16~32 GB)`, `CPU cores: 4`, `RAM: 4 GB`, `VM heap size: 512 MB`
+   - **기존 AVD를 수정한 경우**: API 버전을 낮추거나 `Internal storage` 크기를 바꾼 뒤에는 Device Manager의 기기 우측 `⋮` → **`Wipe Data`**를 1회 실행해야 새 파티션과 OS가 정상 부팅됩니다.
+3. **그래픽 안정화 (`config.ini`)**: 내장 그래픽(Intel Graphics 등) PC에서 장시간 실행 중 에뮬레이터가 강제종료되면, AVD를 닫은 상태에서 `%USERPROFILE%\.android\avd\<AVD이름>.avd\config.ini`의 `hw.gpu.mode`를 `swangle`로 설정합니다. *(주의: Android Studio의 `Edit Device → Finish`를 다시 누르면 `auto`로 초기화되므로 GUI 저장이 끝난 뒤 적용합니다.)*
+4. **Instagram 설치 및 앱 로그인**: 에뮬레이터를 부팅해 Play Store에 로그인한 뒤 **Play Store 설정 → 네트워크 환경설정 → 앱 자동 업데이트 안 함**으로 바꾸고, Instagram을 설치·로그인해 일반 릴스가 열리는지 확인합니다.
+5. **Windows 가상 메모리 및 실행**: 장시간 수집 시 메모리 부족(`adb.exe`·에뮬레이터 종료)을 막기 위해 Windows 가상 메모리(`sysdm.cpl` → 고급 → 성능 설정 → 고급 → 가상 메모리)를 **자동 관리**(또는 16GB 이상)로 설정합니다. 수집을 돌릴 때는 Android Studio를 종료하고 첫 확인 후 `--background`로 실행합니다.
+
+```powershell
+# 저장소 루트에서 연결 확인 및 첫 hybrid 테스트 (예시 AVD 이름: Small_Phone)
+.\collectors\collector.ps1 -Avd 'Small_Phone' --collector-mode hybrid --max-items 10
+```
 
 ### 기능별로 필요한 설치
 

@@ -35,9 +35,9 @@ from .korean_classification import record_is_korean, apply_korean_overrides
 from .android_reel_metrics import AndroidMetricResult, android_result_matches_reel, merge_android_metrics
 from .browser_runtime import load_playwright, locate_browser_executable, safe_close
 from .instagram_reels_browser import REEL_HISTORY_DIRECTORY, REEL_HISTORY_FILENAME, android_recovery_failure, android_metric_queue_counts, clear_collection_stop_request, enqueue_android_app_restart, reset_android_recovery_for_new_run, launch_collection_context, normalize_reel_url, parse_args, rate_limit_state_for_context, relay_new_collection_log_lines, run_collector, run_collectors_in_shared_context, wait_for_stop_or_timeout
-from .android_metric_worker import start_android_metric_worker
+from .android_metric_worker import apply_completed_android_metric_jobs, start_android_metric_worker
 from .process_lock import process_is_alive
-from .reel_store import open_csv_snapshot
+from .reel_store import open_csv_snapshot, replace_file_with_retry
 from .fashion_analyzer import analyze_qualifying_fashion_reels
 from .collection_diagnostics import cumulative_collector_summaries
 from src.exporters.instagram_collector import write_xlsx_workbook, sync_combined_xlsx, REEL_INTERNAL_EXPORT_FIELDS
@@ -181,10 +181,39 @@ def dataset_by_name(config: RunConfig, name: str) -> DatasetConfig:
     raise ValueError(f"Unknown dataset: {name}")
 
 
+_READ_HISTORY_CACHE: dict[str, tuple[tuple[tuple[str, int | None, int | None], ...], list[dict[str, Any]]]] = {}
+
+
+def _history_cache_signature(history: Path, archives: Sequence[Path]) -> tuple[tuple[str, int | None, int | None], ...]:
+    journal = Path(f"{history}.pending.jsonl")
+    tracked = [
+        *archives,
+        history,
+        journal,
+        history.parent / "korean_overrides.json",
+        history.parent / "account_countries.json",
+    ]
+    signature: list[tuple[str, int | None, int | None]] = []
+    for source in tracked:
+        try:
+            stat = source.stat()
+        except OSError:
+            signature.append((str(source), None, None))
+        else:
+            signature.append((str(source), stat.st_mtime_ns, stat.st_size))
+    return tuple(signature)
+
+
 def read_history(dataset: DatasetConfig) -> list[dict[str, Any]]:
     history = dataset.data_root / REEL_HISTORY_DIRECTORY / REEL_HISTORY_FILENAME
+    archives = sorted(history.parent.glob(f"{history.stem}_legacy_*{history.suffix}")) if history.parent.exists() else []
+    cache_key = str(dataset.data_root.resolve())
+    sig = _history_cache_signature(history, archives)
+    cached = _READ_HISTORY_CACHE.get(cache_key)
+    if cached is not None and cached[0] == sig:
+        return [dict(row) for row in cached[1]]
+
     rows: dict[tuple[str, str, str], dict[str, Any]] = {}
-    archives = sorted(history.parent.glob(f"{history.stem}_legacy_*{history.suffix}"))
     for source in [*archives, history]:
         if not source.exists():
             continue
@@ -206,7 +235,11 @@ def read_history(dataset: DatasetConfig) -> list[dict[str, Any]]:
                 if all(key) and key not in seen_pairs:
                     rows[(*key, "")] = row
                     seen_pairs.add(key)
-    return apply_korean_overrides(rows.values(), dataset.data_root)
+    resolved = apply_korean_overrides(rows.values(), dataset.data_root)
+    if len(_READ_HISTORY_CACHE) >= 16:
+        _READ_HISTORY_CACHE.clear()
+    _READ_HISTORY_CACHE[cache_key] = (sig, [dict(row) for row in resolved])
+    return [dict(row) for row in resolved]
 
 
 def _window_bounds_at(now: datetime, interval_minutes: float) -> tuple[datetime, datetime]:
@@ -257,7 +290,7 @@ def _atomic_copy(source: Path, destination: Path) -> None:
     temporary = Path(temporary_name)
     try:
         shutil.copyfile(source, temporary)
-        os.replace(temporary, destination)
+        replace_file_with_retry(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -360,7 +393,7 @@ def _atomic_write_csv(destination: Path, fields: list[str], rows: list[dict[str,
             writer = csv.DictWriter(file, fieldnames=fields, extrasaction="ignore", lineterminator="\r\n")
             writer.writeheader()
             writer.writerows({field: row.get(field, "") for field in fields} for row in rows)
-        os.replace(temporary, destination)
+        replace_file_with_retry(temporary, destination)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -702,6 +735,15 @@ def _generic_collector_options(
     return options, urls_file
 
 
+RECOLLECTION_BATCH_TIMEOUT_SECONDS: float | None = None
+
+
+def _recollection_timeout_seconds(url_count: int) -> float:
+    if RECOLLECTION_BATCH_TIMEOUT_SECONDS is not None:
+        return max(0.01, float(RECOLLECTION_BATCH_TIMEOUT_SECONDS))
+    return max(1800.0, max(1, int(url_count)) * 45.0)
+
+
 async def invoke_generic_recollection_batches(
     *,
     config: RunConfig,
@@ -710,16 +752,17 @@ async def invoke_generic_recollection_batches(
     browser_session: RecollectionBrowserSession | None = None,
 ) -> list[int]:
     """Collect one due-URL batch per domain in a shared authenticated browser."""
-    prepared = [
-        _generic_collector_options(
-            config=config,
-            dataset=dataset,
-            mode="recollect",
-            urls=urls,
-        )
-        for dataset, urls in batches
-    ]
+    prepared: list[tuple[Any, Path | None]] = []
     try:
+        for dataset, urls in batches:
+            prepared.append(
+                _generic_collector_options(
+                    config=config,
+                    dataset=dataset,
+                    mode="recollect",
+                    urls=urls,
+                )
+            )
         options = [options for options, _urls_file in prepared]
         if browser_session is not None:
             return await browser_session.run(options, stop_event)
@@ -920,13 +963,26 @@ async def _invoke_recollection_batches_before_deadline(
     remaining = (deadline - clock()).total_seconds()
     if remaining <= 0:
         return [(jobs, 2, "recollect deadline reached before collector invocation") for _dataset, jobs in batches]
+    total_urls = sum(len(jobs) for _dataset, jobs in batches)
+    batch_timeout = _recollection_timeout_seconds(total_urls)
     try:
-        results = await invoke_generic_recollection_batches(
-            config=config,
-            batches=[(dataset, [job.url for job in jobs]) for dataset, jobs in batches],
-            stop_event=stop_event,
-            browser_session=browser_session,
+        results = await collection_pause.wait_for_active_time(
+            invoke_generic_recollection_batches(
+                config=config,
+                batches=[(dataset, [job.url for job in jobs]) for dataset, jobs in batches],
+                stop_event=stop_event,
+                browser_session=browser_session,
+            ),
+            timeout=batch_timeout,
         )
+    except TimeoutError:
+        if browser_session is not None:
+            close_fn = getattr(browser_session, "close", None)
+            if callable(close_fn):
+                res = close_fn()
+                if asyncio.iscoroutine(res):
+                    await asyncio.gather(res, return_exceptions=True)
+        return [(jobs, 2, f"recollect batch timeout exceeded ({batch_timeout:g}s)") for _dataset, jobs in batches]
     except Exception as error:
         return [(jobs, 2, f"recollect collector failed: {error}") for _dataset, jobs in batches]
     return [
@@ -1099,8 +1155,11 @@ async def _run_fashion_beauty_collection(
                 if config.collector_mode == "hybrid":
                     for dataset in configured_datasets:
                         queue_counts = android_metric_queue_counts(dataset.data_root)
+                        if queue_counts["completed"] and not queue_counts["pending"] and not queue_counts["working"]:
+                            await asyncio.to_thread(apply_completed_android_metric_jobs, dataset.data_root)
+                            queue_counts = android_metric_queue_counts(dataset.data_root)
                         maintenance_pending |= any(queue_counts.values())
-                        if queue_counts["pending"] or queue_counts["completed"]:
+                        if queue_counts["pending"]:
                             start_android_metric_worker(
                                 dataset.data_root,
                                 adb_path=config.android_adb_path,

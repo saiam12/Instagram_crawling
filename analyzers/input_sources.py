@@ -5,23 +5,25 @@ from pathlib import Path
 
 
 SHORTCODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]+$")
+_DIRECT_CLEAN_REEL_URL = re.compile(r"^https://(?:www\.)?instagram\.com/reels?/[A-Za-z0-9_-]+/?$", re.IGNORECASE)
+_INSTAGRAM_MEDIA_URL = re.compile(
+    r"^https?://(?:www\.)?instagram\.com/(?:(?:[A-Za-z0-9._]+/)?(?:reels?|p))/([A-Za-z0-9_-]+)/?(?:[?#].*)?$",
+    re.IGNORECASE,
+)
+
 
 def is_instagram_reel_url(value: object) -> bool:
-    url = str(value or "").strip().lower()
-    prefixes = (
-        "https://www.instagram.com/reel/",
-        "https://www.instagram.com/reels/",
-        "https://instagram.com/reel/",
-        "https://instagram.com/reels/",
-        "https://instagram.com/p/",
-    )
-    return url.startswith(prefixes)
+    url = str(value or "").strip()
+    return bool(_INSTAGRAM_MEDIA_URL.fullmatch(url))
 
 
 def normalize_reel_url(value: object) -> str:
     text = str(value or "").strip()
-    if is_instagram_reel_url(text):
+    if _DIRECT_CLEAN_REEL_URL.fullmatch(text):
         return text
+    match = _INSTAGRAM_MEDIA_URL.fullmatch(text)
+    if match:
+        return f"https://www.instagram.com/reels/{match.group(1)}/"
     if SHORTCODE_PATTERN.fullmatch(text):
         return f"https://www.instagram.com/reels/{text}/"
     return ""

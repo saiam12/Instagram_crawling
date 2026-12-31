@@ -131,12 +131,31 @@ Java는 Android Studio에 포함된 `jbr`을 사용합니다. 설치 위치를 �
 1. 시작 화면에서 **More Actions → Virtual Device Manager**를 엽니다.
    프로젝트 화면에서는 **View → Tool Windows → Device Manager**로 엽니다.
 2. **+ → Create Virtual Device** 또는 **Create Device**를 누릅니다.
-3. **Phone**에서 Play Store 로고가 있는 기기를 선택합니다. **Pixel 8일 필요는 없습니다.**
-4. Google Play가 포함되고 PC 아키텍처와 호환되는 시스템 이미지를 선택합니다.
-   아직 다운로드하지 않았다면 **Download**로 설치한 뒤 다음 단계로 진행합니다.
-5. AVD 이름을 정하고 **Finish**를 누릅니다. 이름에는 영문·숫자·밑줄·점·하이픈을 사용하세요.
-   아래 실행 예시의 `My_AVD`는 이 이름으로 바꿉니다.
-6. Device Manager 목록에서 해당 기기의 **▶** 버튼을 눌러 부팅하고 Android 홈 화면이 나올 때까지 기다립니다.
+3. **Phone**에서 Play Store 아이콘이 있는 기기를 선택합니다. **Pixel 8일 필요는 없으며**, 장시간 수집 시 렌더링·메모리 부하를 줄이기 위해 **Small Phone (720×1280)** 등 저해상도 프로필을 권장합니다.
+4. 구성 화면의 **`Device` 탭**과 **`Additional settings` 탭**을 다음 권장값으로 맞춥니다.
+
+| 탭 | 항목 | 권장 설정 | 이유 |
+|---|---|---|---|
+| `Device` | Name | 영문·숫자·밑줄·점·하이픈만 사용 (예: `Small_Phone`) | 공백 없이 지정하면 `-Avd` 명령과 폴더명이 일치함 |
+| `Device` | API / Services | **`API 34 "UpsideDownCake"; Android 14.0`** / **`Google Play Store`** | Preview(Canary) 및 API 35 초기 이미지의 `batterystats` 리부팅 이슈 회피 |
+| `Device` | System Image | **`Google Play Intel x86_64 Atom System Image`** | 아직 받지 않았다면 다운로드 후 선택 (`16 KB Page Size` 제외) |
+| `Additional settings` | Default boot | **`Cold`** | 스냅샷 손상으로 인한 부팅·I/O 멈춤 방지 |
+| `Additional settings` | Internal storage | **`16 GB` 이상 (권장 16~32 GB)** | 연속 릴스 캐시로 기본 10GB 파티션이 가득 차는 현상 방지 |
+| `Additional settings` | CPU cores / RAM / VM heap | **`4`** / **`4 GB`** / **`512 MB`** | 앱 ANR 및 ART 힙 부족 완화 |
+| `Additional settings` | Graphics acceleration | 기본값 또는 `Software` (아래 `swangle` 안내 참고) | 호스트 GPU 드라이버 충돌 시 소프트웨어 렌더링 사용 |
+
+5. **Finish**를 눌러 저장합니다.
+   - **기존 AVD의 API 버전이나 `Internal storage` 크기를 변경한 경우**: 기존 데이터 이미지(`userdata-qemu.img.qcow2`)와 충돌하거나 용량 변경이 반영되지 않으므로, Device Manager 목록의 기기 우측 `⋮` → **`Wipe Data`**를 최초 1회 실행합니다(기존 앱 로그인은 초기화됩니다).
+6. **(내장 그래픽 PC 권장) `hw.gpu.mode=swangle` 고정**: Intel 내장 그래픽 등에서 호스트 GPU 드라이버 타임아웃(TDR)으로 에뮬레이터가 강제종료(`0xC0000005`)되는 환경을 막으려면, 에뮬레이터가 꺼진 상태에서 해당 AVD의 `config.ini`를 수정합니다. Android Studio의 `Edit Device → Finish`를 다시 누르면 `auto`로 덮어쓰여지므로 **GUI 설정 저장이 끝난 뒤 마지막에** 실행하세요.
+
+```powershell
+# 예시 AVD 이름(Small_Phone)을 본인 AVD 폴더 이름으로 바꾸세요.
+$avdConfig = Join-Path $env:USERPROFILE '.android\avd\Small_Phone.avd\config.ini'
+(Get-Content -LiteralPath $avdConfig) -replace '^hw\.gpu\.mode=.*$', 'hw.gpu.mode=swangle' |
+    Set-Content -LiteralPath $avdConfig -Encoding UTF8
+```
+
+7. Device Manager 목록에서 해당 기기의 **▶** 버튼을 눌러 부팅하고 Android 홈 화면이 나올 때까지 기다립니다.
 
 기기와 시스템 이미지 선택은 [공식 AVD 생성 안내](https://developer.android.com/studio/run/managing-avds)를 참고하세요.
 다른 기기·해상도·Instagram 버전에서는 화면 구성이 달라질 수 있으므로 처음에는 소량 수집으로 확인하세요.
@@ -144,10 +163,10 @@ Java는 Android Studio에 포함된 `jbr`을 사용합니다. 설치 위치를 �
 #### Instagram 설치 및 로그인
 
 1. 에뮬레이터의 Play Store를 열어 Google 계정으로 로그인합니다.
-2. Instagram을 설치하고, 수집 대상에 접근할 수 있는 본인 Instagram 계정으로 로그인합니다.
-3. 추가 인증·권한 안내를 완료하고 화면 잠금을 풀어 둡니다. 브라우저의 로그인과 앱의 로그인은 별개입니다.
-4. 에뮬레이터에서 일반 릴스가 정상적으로 열리는지 확인합니다. 첫 로그인은 기기 창을 보면서 진행하고,
-   로그인과 연결을 확인한 다음부터 `--background`를 사용하세요.
+2. Play Store 우측 상단 프로필 → **설정 → 네트워크 환경설정 → 앱 자동 업데이트 → 앱 자동 업데이트 안 함**으로 변경합니다(수집 중 백그라운드 업데이트로 앱이 종료되거나 화면이 바뀌는 현상 방지).
+3. Instagram을 설치하고, 수집 대상에 접근할 수 있는 본인 Instagram 계정으로 로그인합니다.
+4. 추가 인증·권한 안내를 완료하고 화면 잠금을 풀어 둡니다. 브라우저의 로그인과 앱의 로그인은 별개입니다.
+5. 에뮬레이터에서 일반 릴스가 정상적으로 열리는지 확인한 뒤, 실제 수집을 시작하기 전에 **Android Studio는 종료**해 PC 메모리를 확보합니다. 첫 로그인은 기기 창을 보면서 진행하고, 로그인과 연결을 확인한 다음부터 `--background`를 사용하세요.
 
 #### 연결 확인 및 수집기 실행
 
@@ -176,6 +195,15 @@ $env:ANDROID_HOME = Join-Path $env:LOCALAPPDATA 'Android\Sdk'
 가상화가 꺼져 있으면 BIOS/UEFI의 가상화 옵션과 Windows 하이퍼바이저 설정이 필요할 수 있습니다.
 그래픽 모드는 AVD 설정을 따르며, 소스 코드에서 특정 GPU 모드를 강제하지 않습니다.
 PC별 설정은 [공식 에뮬레이터 가속 안내](https://developer.android.com/studio/run/emulator-acceleration)를 참고하세요.
+
+#### 장시간 `hybrid` 수집 안정화 권장 설정
+
+수 시간 이상 릴스를 연속 수집할 때 앱 강제종료(`Close app`), 입력·UI 응답 지연, 에뮬레이터 비정상 종료(`0xC0000005` / `0x40000015`)가 발생한다면 다음 항목을 확인하세요.
+
+- **시스템 이미지**: 프리뷰(Canary) 이미지나 초기 API 35 이미지(`batterystats-handler` 소프트 리부팅 이슈) 대신 안정 릴리스(예: **Android 14 / API 34 Google Play x86_64**) 사용을 권장합니다.
+- **내부 저장공간(`Internal Storage`)**: 연속 영상 재생 캐시로 기본 10GB 파티션이 포화되면 앱 설정 손상과 I/O 멈춤이 발생할 수 있으므로 **16GB 이상(권장 16~32GB)**으로 잡으세요(기존 AVD의 파티션 크기를 바꾸면 `Wipe Data`가 필요해 앱 로그인이 초기화되니 초기 생성 시 지정하는 것을 권장합니다).
+- **그래픽 백엔드와 해상도**: 내장 그래픽(Intel Graphics 등) 환경에서 호스트 GPU 드라이버 타임아웃(TDR)으로 에뮬레이터가 종료되면 해당 AVD `config.ini`의 `hw.gpu.mode=swangle`(ANGLE 소프트웨어 렌더러)과 저해상도 프로필(예: 720×1280), `hw.ramSize=4096`, `vm.heapSize=512` 조합을 권장합니다.
+- **Windows 가상 메모리(페이지파일)**: 브라우저·Appium·에뮬레이터를 동시에 장시간 실행할 때 커밋 메모리 부족(`0xC0000142`, `adb.exe` 비정상 종료)을 막기 위해 Windows 가상 메모리를 **시스템이 관리하는 크기**(또는 최소 16GB 이상)로 설정하세요.
 
 이하 명령은 **`collectors/` 폴더에서** 실행하는 예시입니다.
 기본 SDK 위치는 `%LOCALAPPDATA%\Android\Sdk`입니다. 다른 폴더에 설치했다면

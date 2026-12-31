@@ -169,12 +169,18 @@ def reel_detail_page_url(value: Any) -> str:
     return f"https://www.instagram.com/reel/{quote(normalized['shortcode'], safe='')}/"
 
 
-def filter_new_urls(urls: list[str], history_rows: list[dict[str, Any]]) -> list[str]:
+def filter_new_urls(urls: list[str], history_rows: Any) -> list[str]:
     """Keep discovered URLs that are absent from the collected Reel history."""
-    history_urls = {
-        normalized["url"] if (normalized := normalize_reel_url(row.get("url"))) else str(row.get("url") or "")
-        for row in history_rows
-    }
+    known = getattr(history_rows, "known_urls", None)
+    if isinstance(known, set):
+        history_urls = known
+    elif isinstance(history_rows, set):
+        history_urls = history_rows
+    else:
+        history_urls = {
+            normalized["url"] if (normalized := normalize_reel_url(row.get("url"))) else str(row.get("url") or "")
+            for row in history_rows
+        }
     return [
         url
         for url in urls

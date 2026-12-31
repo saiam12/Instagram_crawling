@@ -70,11 +70,32 @@ def _is_android_device_connection_error(error: Any) -> bool:
     ) or ("device '" in message and "' not found" in message)
 
 
+def _is_android_device_busy_error(error: Any) -> bool:
+    return "android device busy" in str(error or "").casefold()
+
+
+def _is_android_adb_command_timeout(error: Any) -> bool:
+    return "adb command timed out" in str(error or "").casefold()
+
+
 def _is_android_ui_dump_timeout(error: Any) -> bool:
-    return "adb command timed out" in str(error or "").casefold() and "exec-out sh -c" in str(error or "").casefold()
+    return _is_android_adb_command_timeout(error) and "exec-out sh -c" in str(error or "").casefold()
 
 
 def _is_android_ui_read_failure(error: Any) -> bool:
     message = str(error or "").casefold()
     return _is_android_ui_dump_timeout(error) or "empty or unreadable screen" in message or "uiautomator cleanup failed" in message
+
+
+def _is_android_surface_stall_error(error: Any) -> bool:
+    message = str(error or "").casefold()
+    return any(
+        marker in message
+        for marker in (
+            "did not render a recognizable reel surface",
+            "displayed a loading or temporary-error screen",
+            "asking to open the link in instagram",
+            "instagram app launch failed",
+        )
+    )
 

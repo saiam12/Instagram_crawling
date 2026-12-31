@@ -123,7 +123,9 @@ def cached_guide(response_path):
 
 
 def generate_guide(plan, *, model=DEFAULT_MODEL, response_path=None):
-    pool = SheetsKeyPool(models=[GUIDE_AGENT])
+    from pool.local import GeminiKeyPool
+    mode_name = os.getenv("GEMINI_POOL_MODE", "sheets").strip().lower()
+    pool = GeminiKeyPool(models=[GUIDE_AGENT]) if mode_name == "local" else SheetsKeyPool(models=[GUIDE_AGENT])
     combo = pool.acquire_blocking(max_wait_sec=0)
     response, error = None, None
     try:
@@ -159,7 +161,12 @@ def generate_guide(plan, *, model=DEFAULT_MODEL, response_path=None):
         if isinstance(failure, requests.HTTPError):
             error = SimpleNamespace(code=failure.response.status_code)
             if error.code == 429:
-                pool.mark_cooldown(combo, 60)
+                body_text = getattr(failure.response, "text", "") or str(failure)
+                mark_quota = getattr(pool, "mark_quota_error", None)
+                if callable(mark_quota):
+                    mark_quota(combo, RuntimeError(body_text))
+                else:
+                    pool.mark_cooldown(combo, 60)
         raise
     finally:
         pool.finish(combo, response=response, error=error)

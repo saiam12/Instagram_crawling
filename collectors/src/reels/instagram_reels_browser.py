@@ -470,7 +470,10 @@ PROFILE_REEL_VIEW_RETRY_TIMEOUT_SECONDS = 60.0
 PROFILE_REEL_VIEW_POLL_MILLISECONDS = 250
 PROFILE_REEL_VIEW_TARGET_GRACE_MILLISECONDS = 5_000
 PROFILE_REEL_VIEW_RESPONSE_GRACE_SECONDS = 2.0
-PROFILE_REEL_VIEW_MAX_UNCHANGED_SCROLLS = 20
+PROFILE_REEL_VIEW_MAX_UNCHANGED_SCROLLS = 8
+PROFILE_REEL_VIEW_RETRY_MAX_UNCHANGED_SCROLLS = 20
+PROFILE_REEL_VIEW_PINNED_SKIP_CARDS = 3
+PROFILE_REEL_VIEW_OLDER_STREAK_LIMIT = 6
 PROFILE_REEL_VIEW_PAGE_ATTEMPTS = 2
 PROFILE_REEL_VIEW_RETRY_DELAY_MILLISECONDS = 1_500
 REEL_PAGE_RECYCLE_ITEM_COUNT = 200
@@ -1393,21 +1396,29 @@ async def reconcile_reel_exports(data_dir: Path | str) -> dict[str, Any]:
     added_snapshots = 0
     filled_values = 0
     if updated_path.exists():
-        existing = {_reel_snapshot_key(row): row for row in store.rows}
-        for candidate in _reel_records_from_xlsx(updated_path):
-            key = _reel_snapshot_key(candidate)
-            current = existing.get(key)
-            if current is None:
-                integrate_long_collected_record(store.rows, candidate, enforce_cooldown=False)
-                existing[key] = store.rows[-1]
-                added_snapshots += 1
-                continue
-            for field in CSV_FIELDS:
-                if not current.get(field) and candidate.get(field):
-                    current[field] = candidate[field]
-                    filled_values += 1
-        if added_snapshots or filled_values:
-            await asyncio.to_thread(write_csv_records, history_path, store.rows, store.fields)
+        lock = AtomicProcessLock(_android_metric_queue_paths(destination)["history_lock"], wait_seconds=HISTORY_LOCK_WAIT_SECONDS)
+        if not lock.acquire():
+            raise RuntimeError(f"Timed out waiting to reconcile Reel history; storage lock is busy: {lock.path}")
+        try:
+            store = await LongReelStore.create(history_path)
+            existing = {_reel_snapshot_key(row): row for row in store.rows}
+            for candidate in _reel_records_from_xlsx(updated_path):
+                key = _reel_snapshot_key(candidate)
+                current = existing.get(key)
+                if current is None:
+                    integrate_long_collected_record(store.rows, candidate, enforce_cooldown=False)
+                    existing[key] = store.rows[-1]
+                    added_snapshots += 1
+                    continue
+                for field in CSV_FIELDS:
+                    if not current.get(field) and candidate.get(field):
+                        current[field] = candidate[field]
+                        filled_values += 1
+            if added_snapshots or filled_values:
+                store.rows = enrich_reel_collection_rows(store.rows)
+                await asyncio.to_thread(write_csv_records, history_path, store.rows, store.fields)
+        finally:
+            lock.release()
     outputs = await store.export_outputs()
     users_xlsx = await asyncio.to_thread(write_users_xlsx, destination)
     outputs["users_csv"] = destination / "users.csv"
@@ -1730,15 +1741,28 @@ def merge_follower_data_into_rows(reels: list[dict[str, Any]], users_path: Path)
     return changed
 
 
+HISTORY_LOCK_WAIT_SECONDS = 30.0
+
+
 def merge_follower_data_into_long_reels(csv_path: Path, users_path: Path) -> int:
     if not csv_path.exists() or not users_path.exists():
         return 0
-    fields, reels = read_csv_objects(csv_path)
-    output_fields = [field for field in fields if field not in LEGACY_REEL_DROPPED_FIELDS]
-    changed = merge_follower_data_into_rows(reels, users_path)
-    if changed or output_fields != fields:
-        write_csv_records(csv_path, reels, output_fields)
-    return changed
+    data_dir = csv_path.parent.parent if csv_path.parent.name == REEL_HISTORY_DIRECTORY else csv_path.parent
+    use_history_lock = csv_path.parent.name == REEL_HISTORY_DIRECTORY and csv_path.name == REEL_HISTORY_FILENAME
+    lock = AtomicProcessLock(_android_metric_queue_paths(data_dir)["history_lock"], wait_seconds=HISTORY_LOCK_WAIT_SECONDS) if use_history_lock else None
+    if lock is not None and not lock.acquire():
+        raise RuntimeError(f"Timed out waiting to merge follower counts into Reel history: {lock.path}")
+    try:
+        fields, reels = read_csv_objects(csv_path)
+        output_fields = [field for field in fields if field not in LEGACY_REEL_DROPPED_FIELDS]
+        changed = merge_follower_data_into_rows(reels, users_path)
+        if changed or output_fields != fields:
+            reels = enrich_reel_collection_rows(reels)
+            write_csv_records(csv_path, reels, output_fields)
+        return changed
+    finally:
+        if lock is not None:
+            lock.release()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2104,8 +2128,9 @@ class ReelExplorationRateLimiter:
             return waited
 
 
-_CONTEXT_RATE_LIMIT_STATES: dict[int, InstagramRateLimitState] = {}
-_PAGE_RATE_LIMIT_STATES: dict[int, InstagramRateLimitState] = {}
+_CONTEXT_RATE_LIMIT_STATES: weakref.WeakKeyDictionary[Any, InstagramRateLimitState] = weakref.WeakKeyDictionary()
+_PAGE_RATE_LIMIT_STATES: weakref.WeakKeyDictionary[Any, InstagramRateLimitState] = weakref.WeakKeyDictionary()
+_FALLBACK_RATE_LIMIT_STATES: dict[int, InstagramRateLimitState] = {}
 
 
 def rate_limit_state_for_context(
@@ -2126,13 +2151,22 @@ def rate_limit_state_for_context(
         return state
     except Exception:
         pass
-    key = id(context)
-    return _CONTEXT_RATE_LIMIT_STATES.setdefault(key, state)
+    try:
+        return _CONTEXT_RATE_LIMIT_STATES.setdefault(context, state)
+    except TypeError:
+        if len(_FALLBACK_RATE_LIMIT_STATES) > 256:
+            _FALLBACK_RATE_LIMIT_STATES.clear()
+        return _FALLBACK_RATE_LIMIT_STATES.setdefault(id(context), state)
 
 
 def rate_limit_state_for_page(page: Any) -> InstagramRateLimitState | None:
     state = getattr(page, "_instagram_collector_rate_limit_state", None)
-    return state if isinstance(state, InstagramRateLimitState) else _PAGE_RATE_LIMIT_STATES.get(id(page))
+    if isinstance(state, InstagramRateLimitState):
+        return state
+    try:
+        return _PAGE_RATE_LIMIT_STATES.get(page)
+    except TypeError:
+        return _FALLBACK_RATE_LIMIT_STATES.get(id(page))
 
 
 def assert_instagram_page_access(page: Any, response: Any = None, *, allow_login: bool = False) -> None:
@@ -2191,19 +2225,32 @@ def attach_reel_metadata_collector(
     previous_handler = getattr(page, "_instagram_collector_response_handler", None)
     if previous_handler is not None:
         page.remove_listener("response", previous_handler)
+    pending_tasks: set[asyncio.Task[Any]] = getattr(page, "_instagram_collector_response_tasks", None) or set()
+    try:
+        setattr(page, "_instagram_collector_response_tasks", pending_tasks)
+    except Exception:
+        pass
     if rate_limit_state is not None:
         try:
             setattr(page, "_instagram_collector_rate_limit_state", rate_limit_state)
         except Exception:
-            _PAGE_RATE_LIMIT_STATES[id(page)] = rate_limit_state
+            try:
+                _PAGE_RATE_LIMIT_STATES[page] = rate_limit_state
+            except TypeError:
+                _FALLBACK_RATE_LIMIT_STATES[id(page)] = rate_limit_state
 
     def on_response(response: Any) -> None:
         if rate_limit_state is not None:
             rate_limit_state.observe(response)
-        asyncio.create_task(_collect_reel_metadata_from_response(response, reel_metadata))
+        task = asyncio.create_task(_collect_reel_metadata_from_response(response, reel_metadata))
+        pending_tasks.add(task)
+        task.add_done_callback(pending_tasks.discard)
 
     page.on("response", on_response)
-    page._instagram_collector_response_handler = on_response
+    try:
+        page._instagram_collector_response_handler = on_response
+    except Exception:
+        pass
 
 
 async def collect_embedded_reel_metadata(
@@ -2554,15 +2601,18 @@ def prefilter_hashtag_reel_urls(
     max_upload_age_days: float,
     collected_at: str | None = None,
     required_hashtags: list[str] | None = None,
+    *,
+    existing_by_url: dict[str, list[dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     """Remove known-expired/cooldown candidates before opening Reel pages."""
     timestamp = collected_at or isoformat_utc()
     del required_hashtags
-    existing_by_url: dict[str, list[dict[str, Any]]] = {}
-    for row in existing_rows:
-        url = str(row.get("url", ""))
-        if url:
-            existing_by_url.setdefault(url, []).append(row)
+    if existing_by_url is None:
+        existing_by_url = {}
+        for row in existing_rows:
+            url = str(row.get("url", ""))
+            if url:
+                existing_by_url.setdefault(url, []).append(row)
 
     kept: list[tuple[str, datetime | None, int]] = []
     cooldown_skipped = upload_age_skipped = age_known = age_unknown = 0
@@ -4107,6 +4157,18 @@ class ProfileReelViewEnricher:
                 retry_options["initial_metadata"] = seed
             if isinstance(profile.get("_reel_response_tasks"), set):
                 retry_options["pending_response_tasks"] = profile["_reel_response_tasks"]
+            target_uploaded_at: dict[str, str] = {}
+            for row in (*self.pending.values(), *self._tracked_rows_for_user(username)):
+                if str(row.get("username") or "").casefold() != username.casefold():
+                    continue
+                if user_id and row.get("user_id") and str(row["user_id"]) != user_id:
+                    continue
+                normalized = normalize_reel_url(row.get("url"))
+                uploaded = str(row.get("uploaded_at") or "").strip()
+                if normalized and normalized["shortcode"] in missing and uploaded:
+                    target_uploaded_at.setdefault(normalized["shortcode"], uploaded)
+            if target_uploaded_at:
+                retry_options["target_uploaded_at"] = target_uploaded_at
             lookup_started_at = isoformat_utc()
             found = await read_profile_reel_view_counts(page, username, missing, observed_counts=observed, **retry_options)
             observed.update(found)
@@ -4164,7 +4226,11 @@ class ProfileReelViewEnricher:
             )
         retry_exhausted = payload.get("viewRetry") == "1" or (
             not web_timed_out
-            and report.get("stop_reason") in {"unchanged_grid", "target_seen_exact_unavailable"}
+            and report.get("stop_reason") in {
+                "unchanged_grid",
+                "target_seen_exact_unavailable",
+                "passed_target_uploaded_at",
+            }
         )
         if retry_exhausted:
             profile["profileReelViewRetryExhausted"] = True
@@ -4204,6 +4270,7 @@ async def read_profile_reel_view_counts(
     pending_response_tasks: set[asyncio.Task[None]] | None = None,
     required_duration_shortcodes: set[str] | None = None,
     required_view_shortcodes: set[str] | None = None,
+    target_uploaded_at: dict[str, str] | None = None,
 ) -> dict[str, int]:
     observed = observed_counts if observed_counts is not None else {}
     report = lookup_report if lookup_report is not None else {}
@@ -4215,6 +4282,7 @@ async def read_profile_reel_view_counts(
         lookup_report=report, pending_response_tasks=pending_response_tasks,
         required_duration_shortcodes=required_duration_shortcodes,
         required_view_shortcodes=required_view_shortcodes,
+        target_uploaded_at=target_uploaded_at,
     )
     try:
         return await asyncio.wait_for(
@@ -4240,6 +4308,7 @@ async def _read_profile_reel_view_counts(
     pending_response_tasks: set[asyncio.Task[None]] | None = None,
     required_duration_shortcodes: set[str] | None = None,
     required_view_shortcodes: set[str] | None = None,
+    target_uploaded_at: dict[str, str] | None = None,
 ) -> dict[str, int]:
     """Read exact play_count integers from the creator Reels GraphQL response."""
     normalized_username = str(username or "").strip().lstrip("@")
@@ -4255,6 +4324,8 @@ async def _read_profile_reel_view_counts(
     response_tasks: set[asyncio.Task[None]] = set()
     seen_scripts: set[str] = set()
     seen_cards: set[str] = set()
+    ordered_cards: list[str] = []
+    ordered_cards_set: set[str] = set()
     target_grace_seen: set[str] = set()
     report = lookup_report if lookup_report is not None else {}
     report.update(policy_version="profile-view-20261025-v5", stop_reason="not_reached_or_not_exposed",
@@ -4321,6 +4392,10 @@ async def _read_profile_reel_view_counts(
     async def wait_for_visible_targets(state: list[Any] | None) -> dict[str, int]:
         if state is not None:
             seen_cards.update(state[3])
+            for card_code in state[3]:
+                if card_code not in ordered_cards_set:
+                    ordered_cards_set.add(card_code)
+                    ordered_cards.append(card_code)
             visible_missing = set(state[3]) & (targets - completed_targets(exact_target_counts())) - target_grace_seen
             if visible_missing:
                 # The progress snapshot includes hidden/prefetched links too.
@@ -4363,6 +4438,39 @@ async def _read_profile_reel_view_counts(
             "complete" if targets <= completed_targets(exact_target_counts()) else "target_seen_exact_unavailable"
         )
         return True
+
+    def passed_target_upload_window(found: dict[str, int]) -> bool:
+        if not target_uploaded_at:
+            return False
+        unresolved = targets - completed_targets(found)
+        if not unresolved or (unresolved & seen_cards):
+            return False
+        unresolved_times = []
+        for code in unresolved:
+            raw_ts = target_uploaded_at.get(code) or metadata.get(code, {}).get("uploadedAt")
+            parsed = parse_datetime(raw_ts) if raw_ts else None
+            if parsed is None:
+                return False
+            unresolved_times.append(parsed)
+        oldest_target_time = min(unresolved_times)
+        older_streak = 0
+        for card_code in ordered_cards[PROFILE_REEL_VIEW_PINNED_SKIP_CARDS:]:
+            candidate = metadata.get(card_code)
+            if not isinstance(candidate, dict):
+                continue
+            owner = str(candidate.get("username") or "").casefold()
+            if owner and owner != normalized_username.casefold():
+                continue
+            card_time = parse_datetime(candidate.get("uploadedAt"))
+            if card_time is None:
+                continue
+            if card_time < oldest_target_time:
+                older_streak += 1
+                if older_streak >= PROFILE_REEL_VIEW_OLDER_STREAK_LIMIT:
+                    return True
+            else:
+                older_streak = 0
+        return False
 
     listener_attached = False
     try:
@@ -4412,6 +4520,16 @@ async def _read_profile_reel_view_counts(
                 return found
             if finish_if_targets_checked():
                 return exact_target_counts()
+            if passed_target_upload_window(found):
+                if tasks := active_response_tasks():
+                    await asyncio.wait(tasks, timeout=PROFILE_REEL_VIEW_RESPONSE_GRACE_SECONDS)
+                await collect_embedded_reel_metadata(page, metadata, seen_scripts=seen_scripts)
+                found = exact_target_counts()
+                if targets <= completed_targets(found):
+                    return found
+                if passed_target_upload_window(found):
+                    report["stop_reason"] = "passed_target_uploaded_at"
+                    return found
             settle_milliseconds = (
                 PROFILE_REEL_VIEW_EMPTY_GRID_WAIT_MILLISECONDS
                 if first_grid is None or not first_grid[3]
@@ -4427,11 +4545,26 @@ async def _read_profile_reel_view_counts(
                 return found
             if finish_if_targets_checked():
                 return exact_target_counts()
+            if passed_target_upload_window(found):
+                if tasks := active_response_tasks():
+                    await asyncio.wait(tasks, timeout=PROFILE_REEL_VIEW_RESPONSE_GRACE_SECONDS)
+                await collect_embedded_reel_metadata(page, metadata, seen_scripts=seen_scripts)
+                found = exact_target_counts()
+                if targets <= completed_targets(found):
+                    return found
+                if passed_target_upload_window(found):
+                    report["stop_reason"] = "passed_target_uploaded_at"
+                    return found
             try:
                 scroll_step = await page.evaluate("() => Math.max(120, Math.min(900, Math.floor(window.innerHeight * 0.8)))")
                 scroll_step = max(120, min(900, int(scroll_step)))
             except (TypeError, ValueError):
                 scroll_step = 600
+            max_unchanged_scrolls = (
+                PROFILE_REEL_VIEW_RETRY_MAX_UNCHANGED_SCROLLS
+                if retry
+                else PROFILE_REEL_VIEW_MAX_UNCHANGED_SCROLLS
+            )
             unchanged_scrolls = 0
             attempt = 0
             while retry or attempt < PROFILE_REEL_VIEW_SCROLL_ATTEMPTS:
@@ -4460,6 +4593,16 @@ async def _read_profile_reel_view_counts(
                         return found
                     if finish_if_targets_checked():
                         return exact_target_counts()
+                    if passed_target_upload_window(found):
+                        if tasks := active_response_tasks():
+                            await asyncio.wait(tasks, timeout=PROFILE_REEL_VIEW_RESPONSE_GRACE_SECONDS)
+                        await collect_embedded_reel_metadata(page, metadata, seen_scripts=seen_scripts)
+                        found = exact_target_counts()
+                        if targets <= completed_targets(found):
+                            return found
+                        if passed_target_upload_window(found):
+                            report["stop_reason"] = "passed_target_uploaded_at"
+                            break
                     if (
                         current_scroll_state is not None
                         and current_scroll_state == previous_scroll_state
@@ -4467,7 +4610,7 @@ async def _read_profile_reel_view_counts(
                         and len(found) == previous_found_count
                     ):
                         unchanged_scrolls += 1
-                        if unchanged_scrolls >= PROFILE_REEL_VIEW_MAX_UNCHANGED_SCROLLS:
+                        if unchanged_scrolls >= max_unchanged_scrolls:
                             # Finish an already received response before treating
                             # an unchanged bottom as a missing-target result.
                             if tasks := active_response_tasks():
@@ -6447,13 +6590,17 @@ async def _run_collector_once(
             async def capture_popup_candidate(url: str) -> None:
                 nonlocal filtered_count, cooldown_skipped_count
                 prefiltered = prefilter_hashtag_reel_urls(
-                    [url], reel_metadata, reel_store.rows, options.max_upload_age_days,
+                    [url],
+                    reel_metadata,
+                    reel_store.rows,
+                    options.max_upload_age_days,
+                    existing_by_url=reel_store.rows_by_url,
                 )
                 filtered_count += prefiltered["uploadAgeSkipped"]
                 cooldown_skipped_count += prefiltered["cooldownSkipped"]
                 if not prefiltered["urls"] or url in attempted_hashtag_urls:
                     return
-                if options.new_urls_only and not filter_new_urls([url], reel_store.rows):
+                if options.new_urls_only and not filter_new_urls([url], reel_store):
                     return
                 await reel_exploration_limiter.wait_for_slot()
                 attempted_hashtag_urls.add(url)
@@ -7181,7 +7328,10 @@ async def run_collectors_in_shared_context(
             results.append(result)
             state = getattr(context, "_instagram_collector_rate_limit_state", None)
             if state is None:
-                state = _CONTEXT_RATE_LIMIT_STATES.get(id(context))
+                try:
+                    state = _CONTEXT_RATE_LIMIT_STATES.get(context)
+                except TypeError:
+                    state = _FALLBACK_RATE_LIMIT_STATES.get(id(context))
             if getattr(state, "terminate_after_resume", False):
                 # Preserve the one-result-per-dataset contract for scheduler
                 # callers while preventing any later dataset from issuing

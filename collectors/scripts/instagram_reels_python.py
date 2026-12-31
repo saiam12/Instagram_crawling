@@ -48,9 +48,14 @@ from src.reels.collector_modes import (  # noqa: E402
     MODE_COMMANDS,
     extract_collector_mode,
 )
+from src.reels.api_tracking import (  # noqa: E402
+    SUPPORTED_PROVIDERS,
+    ApiTrackConfig,
+    run_api_tracking,
+)
 
 
-USAGE = """usage: instagram_reels_python.py {collect,refresh,followers,xlsx,reconcile,android-worker,hashtag-posts,fashion,beauty,fashion-beauty} [collector options]
+USAGE = """usage: instagram_reels_python.py {collect,refresh,followers,xlsx,reconcile,android-worker,hashtag-posts,fashion,beauty,fashion-beauty,api-track} [collector options]
 
 commands:
   collect     collect new Reels
@@ -63,6 +68,7 @@ commands:
   fashion         run the Fashion-only scheduled collection
   beauty          run the Beauty-only scheduled collection
   fashion-beauty  alternate Fashion and Beauty every discovery window
+  api-track       discover up to 100 Reels via API only, track only those for 7d every 2h via existing crawler
 
 All options after the command are passed to the Python collector. Examples:
   python scripts/instagram_reels_python.py collect --max-items 50 --background
@@ -78,6 +84,7 @@ All options after the command are passed to the Python collector. Examples:
   python scripts/instagram_reels_python.py fashion
   python scripts/instagram_reels_python.py beauty
   python scripts/instagram_reels_python.py fashion-beauty
+  python scripts/instagram_reels_python.py api-track --dry-run
 """
 
 
@@ -562,15 +569,75 @@ def refresh_until_collection_count(dataset: DatasetConfig, urls: list[str], argu
             print(f"[REFRESH] Retry {attempt}/{_COLLECTOR_RETRY_MAX_ATTEMPTS} in {delay:g}s: {url}", flush=True)
 
 
+def parse_api_track_command(arguments: list[str]) -> ApiTrackConfig:
+    collector_mode, remaining = extract_collector_mode(arguments)
+    parser = argparse.ArgumentParser(
+        prog="instagram_reels_python.py api-track",
+        description="Discover new Reels via API and track only those Reels with the existing crawler.",
+        epilog="Tracking crawler mode: --collector-mode {web,hybrid} (default: web).",
+    )
+    parser.add_argument("--data-dir", type=Path, default=PROJECT_ROOT / "data" / "api_tracking")
+    parser.add_argument("--provider", choices=SUPPORTED_PROVIDERS, default="apify")
+    parser.add_argument("--daily-new-limit", type=_positive_integer, default=100)
+    parser.add_argument("--discovery-days", type=_positive_integer, default=1)
+    parser.add_argument("--max-tracked-reels", type=_positive_integer, default=100)
+    parser.add_argument("--track-days", type=_positive_integer, default=7)
+    parser.add_argument("--track-interval-hours", type=_finite_positive, default=2.0)
+    parser.add_argument("--analysis-model", default="gemini-3.6-flash", help="Gemini model pinned for api-track Reels only.")
+    parser.add_argument("--max-age-days", type=_positive_integer, default=1, help="Only keep Reels posted within the last N days (deepmine).")
+    parser.add_argument("--only-posts-newer-than", help="Lower-bound upload date (e.g. 2026-12-23) for deepmine discovery.")
+    parser.add_argument("--hashtag-query", help="Hashtags separated by OR for API discovery.")
+    parser.add_argument("--dry-run", action="store_true", help="Print budget/schedule status without calling an API or crawler.")
+    options = parser.parse_args(remaining)
+    # Default tracking crawler mode to web unless explicitly passed as hybrid.
+    explicit_mode = any(
+        arg in {"--collector-mode", "--android-metrics", "--no-android-metrics"}
+        or arg.startswith("--collector-mode=")
+        for arg in arguments
+    )
+    if not explicit_mode:
+        collector_mode = "web"
+    hashtags: tuple[str, ...] = ()
+    if options.hashtag_query:
+        try:
+            hashtags = tuple(parse_hashtag_query(options.hashtag_query))
+        except ValueError as error:
+            parser.error(str(error))
+    return ApiTrackConfig(
+        data_dir=options.data_dir.resolve(),
+        provider=options.provider,
+        collector_mode=collector_mode,
+        daily_new_limit=options.daily_new_limit,
+        discovery_days=options.discovery_days,
+        max_tracked_reels=options.max_tracked_reels,
+        track_days=options.track_days,
+        track_interval_hours=options.track_interval_hours,
+        analysis_model=options.analysis_model,
+        hashtags=hashtags,
+        max_age_days=options.max_age_days,
+        only_posts_newer_than=options.only_posts_newer_than,
+        dry_run=options.dry_run,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     if not arguments or arguments[0] in {"-h", "--help"}:
         print(USAGE)
         return 0
     command = arguments.pop(0).lower()
-    if command not in {"collect", "refresh", "followers", "xlsx", "reconcile", "android-worker", "hashtag-posts", *SCHEDULED_COMMAND_DOMAINS}:
+    if command not in {"collect", "refresh", "followers", "xlsx", "reconcile", "android-worker", "hashtag-posts", "api-track", *SCHEDULED_COMMAND_DOMAINS}:
         print(f"Unknown command: {command}\n\n{USAGE}", file=sys.stderr)
         return 2
+    if command == "api-track":
+        try:
+            return run_api_tracking(parse_api_track_command(arguments))
+        except KeyboardInterrupt:
+            print("[API-TRACK] Stopped; saved state preserved.")
+            return 130
+        except Exception as error:
+            print(str(error), file=sys.stderr)
+            return 1
     try:
         collector_mode, arguments = extract_collector_mode(arguments)
     except ValueError as error:

@@ -1,16 +1,21 @@
 """Read-only, bounded projection of the configured Analyzer dataset for charts."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import re
+import threading
 from datetime import datetime, timezone
 from visualization_data import metric_number
 from classification import korean_value
 from src.reels.korean_classification import normalize_account_country
 from src.reels.korean_classification import apply_korean_overrides
 from src.analysis_categories import normalize_content_type
-from recommendations import collected_metrics, metric_projection, METRICS
+from recommendations import _file_sig, _metrics_roots_signature, collected_metrics, metric_projection, METRICS
+
+_ANALYSIS_CACHE: dict[tuple[str, bool], tuple[tuple, dict]] = {}
+_ANALYSIS_CACHE_LOCK = threading.Lock()
 
 
 def text(value, limit=1000):
@@ -112,6 +117,25 @@ def scene_projection(item):
 
 
 def read_analysis(path, *, frozen_metrics=False):
+    data_root_probe = path.parent / ".datasets" / "fashion"
+    if not data_root_probe.is_dir():
+        data_root_probe = path.parent
+    file_sig = _file_sig(path)
+    cache_sig = (
+        file_sig,
+        frozen_metrics,
+        () if frozen_metrics else (
+            _file_sig(data_root_probe / ".collector" / "korean_overrides.json"),
+            _file_sig(data_root_probe / ".collector" / "account_countries.json"),
+            _metrics_roots_signature(path.parent),
+        ),
+    )
+    cache_key = (str(path.resolve()), bool(frozen_metrics))
+    if file_sig[0] is not None:
+        with _ANALYSIS_CACHE_LOCK:
+            cached = _ANALYSIS_CACHE.get(cache_key)
+            if cached is not None and cached[0] == cache_sig:
+                return copy.deepcopy(cached[1])
     limit = 32 * 1024 * 1024
     try:
         with path.open("rb") as stream:
@@ -201,5 +225,10 @@ def read_analysis(path, *, frozen_metrics=False):
         warnings.append(f"분석 또는 릴스 식별자가 없는 {skipped}건 제외")
     if duplicates:
         warnings.append(f"중복 {duplicates}건 제외 · 파일 뒤쪽 레코드 우선")
-    return {"version": 1, "source": "collectors/data/collector/reel_analysis.json",
-            "loaded_at": datetime.now(timezone.utc).isoformat(), "rows": rows, "warnings": warnings}
+    result = {"version": 1, "source": "collectors/data/collector/reel_analysis.json",
+              "loaded_at": datetime.now(timezone.utc).isoformat(), "rows": rows, "warnings": warnings}
+    with _ANALYSIS_CACHE_LOCK:
+        if len(_ANALYSIS_CACHE) >= 16:
+            _ANALYSIS_CACHE.clear()
+        _ANALYSIS_CACHE[cache_key] = (cache_sig, copy.deepcopy(result))
+    return result

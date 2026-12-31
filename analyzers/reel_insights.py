@@ -109,8 +109,15 @@ common_* 필드는 여러 영상에서 반복되는 패턴만 빈도가 높은 �
 def analyze_batch(records: list[dict], model: str = MODEL) -> InsightBatch:
     if model not in ALLOWED_MODELS:
         raise ValueError(f"지원하지 않는 Gemini 모델입니다: {model}")
+    previous_models = os.environ.get("GEMINI_MODELS")
     os.environ["GEMINI_MODELS"] = model
-    pool = create_pool()
+    try:
+        pool = create_pool()
+    finally:
+        if previous_models is None:
+            os.environ.pop("GEMINI_MODELS", None)
+        else:
+            os.environ["GEMINI_MODELS"] = previous_models
 
     def call(client, selected_model):
         return client.models.generate_content(
@@ -123,7 +130,7 @@ def analyze_batch(records: list[dict], model: str = MODEL) -> InsightBatch:
         )
 
     response = _call_with_pool(pool, call, max_attempts=2)
-    return InsightBatch.model_validate_json(response.text)
+    return response if isinstance(response, InsightBatch) else InsightBatch.model_validate_json(response.text)
 
 
 def distribution(videos: list[dict], field: str) -> list[dict]:
@@ -207,32 +214,42 @@ def run(input_path: Path, output_path: Path, report_path: Path, state_path: Path
     existing_videos = existing.get("videos", []) if isinstance(existing, dict) else []
     by_id = {video.get("reel_id"): video for video in existing_videos if isinstance(video, dict) and video.get("reel_id")}
     pending = [record for record in compact if by_id.get(record["reel_id"], {}).get("source_fingerprint") != record_fingerprint(record)]
-    if force and not pending:
-        pending = compact
+    if force:
+        pending = list(compact)
     limit = max(1, batch_size)
     if not force and len(pending) < limit:
         _write_json_atomic(state_path, {"status": "not_due", "pending": len(pending), "batch_size": batch_size, "model": model})
         return "not_due"
-    pending = pending[:limit]
+    if not pending:
+        _write_json_atomic(state_path, {"status": "not_due", "pending": 0, "batch_size": batch_size, "model": model})
+        return "not_due"
+
+    target_count = len(pending) if force else (len(pending) // limit) * limit
+    chunks = [pending[i:i + limit] for i in range(0, target_count, limit)]
+    processed_total = 0
+    latest_batch = None
 
     try:
-        batch = analyze_batch(pending, model)
-        returned = {video.reel_id: video for video in batch.videos}
-        missing = [record["reel_id"] for record in pending if record["reel_id"] not in returned]
-        if missing:
-            raise ValueError(f"Gemini가 {len(missing)}개 reel_id를 반환하지 않았습니다: {', '.join(missing[:5])}")
-        for record in pending:
-            video = returned[record["reel_id"]].model_dump()
-            video["source_fingerprint"] = record_fingerprint(record)
-            by_id[record["reel_id"]] = video
+        for chunk in chunks:
+            batch = analyze_batch(chunk, model)
+            returned = {video.reel_id: video for video in batch.videos}
+            missing = [record["reel_id"] for record in chunk if record["reel_id"] not in returned]
+            if missing:
+                raise ValueError(f"Gemini가 {len(missing)}개 reel_id를 반환하지 않았습니다: {', '.join(missing[:5])}")
+            for record in chunk:
+                video = returned[record["reel_id"]].model_dump()
+                video["source_fingerprint"] = record_fingerprint(record)
+                by_id[record["reel_id"]] = video
+            processed_total += len(chunk)
+            latest_batch = batch
         videos = [by_id[record["reel_id"]] for record in compact if record["reel_id"] in by_id]
-        payload = build_output(videos, batch, model)
+        payload = build_output(videos, latest_batch, model)
         _write_json_atomic(output_path, payload)
         write_html_report(payload, report_path)
-        _write_json_atomic(state_path, {"status": "succeeded", "processed": len(pending), "video_count": len(videos), "model": model, "updated_at": payload["updated_at"]})
+        _write_json_atomic(state_path, {"status": "succeeded", "processed": processed_total, "video_count": len(videos), "model": model, "updated_at": payload["updated_at"]})
         return "succeeded"
     except Exception as error:
-        _write_json_atomic(state_path, {"status": "failed", "pending": len(pending), "model": model, "error": str(error), "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")})
+        _write_json_atomic(state_path, {"status": "failed", "pending": len(pending) - processed_total, "model": model, "error": str(error), "updated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")})
         raise
 
 

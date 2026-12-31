@@ -1,6 +1,7 @@
 """Durable Android job execution and result publication."""
 from __future__ import annotations
 
+import copy
 import json
 import math
 import os
@@ -16,7 +17,10 @@ from pathlib import Path
 from typing import Any, Sequence
 from . import collection_pause
 from .android_metric_policy import (
+    _is_android_adb_command_timeout,
+    _is_android_device_busy_error,
     _is_android_device_connection_error,
+    _is_android_surface_stall_error,
     _is_android_ui_dump_timeout,
     _is_android_ui_read_failure,
     compare_python_and_android_counts,
@@ -41,6 +45,7 @@ from .android_reel_metrics import (
 from .collection_diagnostics import CollectorDiagnostics
 from .collection_log import append_collection_log, collection_log_path, print_new_collection_log_lines
 from .collection_settings import (
+    ANDROID_CACHE_TRIM_INTERVAL_REELS,
     ANDROID_DEVICE_RECONNECT_SECONDS,
     ANDROID_METRIC_FAILURE_BACKOFF_SECONDS,
     ANDROID_METRIC_MAX_ATTEMPTS_PER_REEL,
@@ -53,6 +58,7 @@ from .collection_settings import (
     ANDROID_UI_MAX_RETRY_DELAY_SECONDS,
     ANDROID_UI_RECOVERY_COOLDOWN_SECONDS,
     ANDROID_UI_RETRY_DELAY_SECONDS,
+    ANDROID_UNMATCHED_COMPLETION_GRACE_SECONDS,
     COLLECTION_MAX_CONSECUTIVE_FAILURES,
     PYTHON_ANDROID_COMPARISON_COUNT_FIELDS,
     PYTHON_VERSION_ROOT,
@@ -149,12 +155,65 @@ def enqueue_android_metric_job(
     return job_id
 
 
+_JOB_JSON_CACHE_MAX = 4096
+_job_json_cache: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_job_json_cache_lock = threading.Lock()
+_collected_view_targets_cache: dict[str, tuple[tuple[int | None, ...], set[tuple[str, str]]]] = {}
+_collected_view_targets_lock = threading.Lock()
+
+
 def _read_android_metric_job(path: Path) -> dict[str, Any] | None:
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    cache_key = str(path)
+    with _job_json_cache_lock:
+        cached = _job_json_cache.get(cache_key)
+        if cached is not None and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+            return copy.deepcopy(cached[2])
     try:
         value = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, TypeError, ValueError, json.JSONDecodeError):
         return None
-    return value if isinstance(value, dict) else None
+    if not isinstance(value, dict):
+        return None
+    with _job_json_cache_lock:
+        if len(_job_json_cache) >= _JOB_JSON_CACHE_MAX:
+            _job_json_cache.clear()
+        _job_json_cache[cache_key] = (stat.st_mtime_ns, stat.st_size, copy.deepcopy(value))
+    return value
+
+
+def _file_stat_signature(path: Path) -> tuple[int | None, int | None]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return (None, None)
+    return (stat.st_mtime_ns, stat.st_size)
+
+
+def _collected_android_view_targets(history: Path) -> set[tuple[str, str]]:
+    if not history.exists():
+        return set()
+    journal = Path(f"{history}.pending.jsonl")
+    sig = (*_file_stat_signature(history), *_file_stat_signature(journal))
+    key = str(history)
+    with _collected_view_targets_lock:
+        cached = _collected_view_targets_cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+    rows = read_csv_objects(history, synchronize_history=True)[1]
+    collected = {
+        (str(row.get("url", "")), str(row.get("collected_at", "")))
+        for row in rows
+        if exact_visible_reel_count(str(row.get("view_count", ""))) is not None
+    }
+    with _collected_view_targets_lock:
+        if len(_collected_view_targets_cache) >= 32:
+            _collected_view_targets_cache.clear()
+        _collected_view_targets_cache[key] = (sig, collected)
+    return collected
 
 
 def _android_completion_matches_job(completed: Any, job: dict[str, Any], fallback_job_id: str) -> bool:
@@ -217,28 +276,21 @@ def _recover_android_metric_working_jobs(paths: dict[str, Path]) -> None:
 
 def _android_view_target_is_collected(data_dir: Path, target: dict[str, Any]) -> bool:
     history = data_dir / REEL_HISTORY_DIRECTORY / REEL_HISTORY_FILENAME
-    rows = read_csv_objects(history, synchronize_history=True)[1] if history.exists() else []
-    return any(
-        row.get("url") == target.get("url")
-        and row.get("collected_at") == target.get("collected_at")
-        and exact_visible_reel_count(str(row.get("view_count", ""))) is not None
-        for row in rows
-    )
+    collected = _collected_android_view_targets(history)
+    return (str(target.get("url", "")), str(target.get("collected_at", ""))) in collected
 
 
 def prune_collected_android_view_jobs(data_dir: Path) -> int:
     """Remove only pending view helpers satisfied by the same stored snapshot."""
     pending = data_dir / REEL_HISTORY_DIRECTORY / "android_metric_queue" / "pending"
+    if not pending.exists():
+        return 0
     jobs = [(path, _read_android_metric_job(path)) for path in pending.glob("*.json")]
     jobs = [(path, job) for path, job in jobs if job and job.get("kind") == "profile_view_count"]
     if not jobs:
         return 0
     history = data_dir / REEL_HISTORY_DIRECTORY / REEL_HISTORY_FILENAME
-    rows = read_csv_objects(history, synchronize_history=True)[1] if history.exists() else []
-    collected = {
-        (str(row.get("url", "")), str(row.get("collected_at", "")))
-        for row in rows if exact_visible_reel_count(str(row.get("view_count", ""))) is not None
-    }
+    collected = _collected_android_view_targets(history)
     removed = 0
     for path, job in jobs:
         target = job.get("target") or {}
@@ -249,6 +301,88 @@ def prune_collected_android_view_jobs(data_dir: Path) -> int:
             except FileNotFoundError:
                 pass  # The worker may have claimed it; it rechecks before navigation.
     return removed
+
+
+def prune_completed_queue_and_logs(
+    data_dir: Path | str,
+    *,
+    keep_completed_files: int = 500,
+    keep_diagnostic_logs: int = 100,
+) -> dict[str, int]:
+    """Archive excess recollection markers to JSONL and prune old diagnostic logs safely."""
+    destination = Path(data_dir).resolve()
+    paths = _android_metric_queue_paths(destination)
+    archived_recollections = 0
+    recollection_dir = paths["recollection_completed"]
+    if recollection_dir.is_dir():
+        markers: list[tuple[int, str, Path]] = []
+        try:
+            with os.scandir(recollection_dir) as entries:
+                for entry in entries:
+                    if entry.is_file() and entry.name.endswith(".json"):
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        markers.append((stat.st_mtime_ns, entry.name, Path(entry.path)))
+        except OSError:
+            markers = []
+        if len(markers) > max(0, keep_completed_files):
+            markers.sort(key=lambda item: (item[0], item[1]))
+            excess = markers[: len(markers) - max(0, keep_completed_files)]
+            archive_path = paths["root"] / "recollection_completed_archive.jsonl"
+            archive_path.parent.mkdir(parents=True, exist_ok=True)
+            archived_paths: list[Path] = []
+            try:
+                with archive_path.open("a", encoding="utf-8", newline="\n") as handle:
+                    for _mtime, _name, marker_path in excess:
+                        payload = _read_android_metric_job(marker_path)
+                        if payload is None:
+                            continue
+                        handle.write(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n")
+                        archived_paths.append(marker_path)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                for marker_path in archived_paths:
+                    marker_path.unlink(missing_ok=True)
+                    archived_recollections += 1
+            except OSError:
+                pass
+
+    pruned_logs = 0
+    logs_dir = destination / "logs"
+    if logs_dir.is_dir():
+        cutoff_ns = int((time.time() - 86_400) * 1_000_000_000)
+        log_entries: list[tuple[int, str, Path]] = []
+        try:
+            with os.scandir(logs_dir) as entries:
+                for entry in entries:
+                    if entry.is_file() and entry.name.startswith("instagram_") and (
+                        entry.name.endswith(".log") or entry.name.endswith(".jsonl")
+                    ):
+                        try:
+                            stat = entry.stat()
+                        except OSError:
+                            continue
+                        log_entries.append((stat.st_mtime_ns, entry.name, Path(entry.path)))
+        except OSError:
+            log_entries = []
+        if len(log_entries) > max(0, keep_diagnostic_logs):
+            log_entries.sort(key=lambda item: (item[0], item[1]))
+            excess_logs = log_entries[: len(log_entries) - max(0, keep_diagnostic_logs)]
+            for mtime_ns, _name, log_path in excess_logs:
+                if mtime_ns >= cutoff_ns:
+                    continue
+                try:
+                    log_path.unlink(missing_ok=True)
+                    pruned_logs += 1
+                except OSError:
+                    pass
+
+    return {
+        "archived_recollection_completed": archived_recollections,
+        "pruned_diagnostic_logs": pruned_logs,
+    }
 
 
 def _claim_android_metric_job(paths: dict[str, Path]) -> tuple[Path, dict[str, Any]] | None:
@@ -492,13 +626,45 @@ def apply_completed_android_metric_jobs(
             (str(row.get("url", "")), str(row.get("collected_at", ""))): row
             for row in rows
         }
+        journal_path = Path(f"{history_path}.pending.jsonl")
+        journal_targets: set[tuple[str, str]] = set()
+        if journal_path.exists():
+            try:
+                for line in journal_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict):
+                        journal_targets.add((str(entry.get("url", "")), str(entry.get("collected_at", ""))))
+            except OSError:
+                pass
+        now = utc_now()
         applied_paths: list[Path] = []
+        applied_results: list[dict[str, Any]] = []
         updated = 0
         for completed in completed_paths:
             result = _read_android_metric_job(completed)
             target = result.get("target") if isinstance(result, dict) and isinstance(result.get("target"), dict) else {}
-            row = target_rows.get((str(target.get("url", "")), str(target.get("collected_at", ""))))
+            target_key = (str(target.get("url", "")), str(target.get("collected_at", "")))
+            row = target_rows.get(target_key)
             if row is None or result is None:
+                if row is None and result is not None and target_key not in journal_targets:
+                    completed_at = parse_datetime(result.get("completed_at"))
+                    if completed_at is None:
+                        try:
+                            completed_at = datetime.fromtimestamp(completed.stat().st_mtime, tz=timezone.utc)
+                        except OSError:
+                            completed_at = now
+                    if (now - completed_at).total_seconds() >= ANDROID_UNMATCHED_COMPLETION_GRACE_SECONDS:
+                        quarantine = completed.parent.parent / "unmatched_completed"
+                        quarantine.mkdir(exist_ok=True)
+                        os.replace(completed, quarantine / completed.name)
+                        append_collection_log(
+                            destination, "android", "completed_metric_quarantined_unmatched",
+                            url=target.get("url"), collected_at=target.get("collected_at"),
+                            completed_at=result.get("completed_at"),
+                        )
                 continue
             metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
             expected_username = str(row.get("username") or target.get("username") or "").strip().lstrip('@').casefold()
@@ -525,6 +691,7 @@ def apply_completed_android_metric_jobs(
                                           url=target.get("url"), collected_at=target.get("collected_at"),
                                           observed_at=result.get("completed_at"), reason=reason, view_count=count)
                 applied_paths.append(completed)
+                applied_results.append(result)
                 continue
             if "missing_count_fields" in result:
                 for field in set(result["missing_count_fields"]) & {"share_count", "comment_count", "repost_count"}:
@@ -533,6 +700,7 @@ def apply_completed_android_metric_jobs(
                         row[field] = count
                         updated += 1
                 applied_paths.append(completed)
+                applied_results.append(result)
                 continue
             mismatch = str(result.get("android_mismatch", "") or "")
             if mismatch and row.get("android_mismatch") != mismatch:
@@ -567,20 +735,17 @@ def apply_completed_android_metric_jobs(
                         username=expected_username,
                     )
             applied_paths.append(completed)
+            applied_results.append(result)
         if applied_paths:
             rows = enrich_reel_collection_rows(apply_korean_overrides(rows, destination))
             fields = list(dict.fromkeys([*fields, "korean", "korean_source", "account_country"]))
             write_csv_records(history_path, rows, fields)
             if export_outputs:
-                write_long_output_bundle(history_path, rows, fields)
+                write_long_output_bundle(history_path, rows, fields, include_count_history=False)
             write_count_history_xlsx(
                 destination,
                 rows,
-                android_results=[
-                    result
-                    for completed in applied_paths
-                    if (result := _read_android_metric_job(completed)) is not None
-                ],
+                android_results=applied_results,
             )
             for completed in applied_paths:
                 completed.unlink(missing_ok=True)
@@ -725,6 +890,7 @@ def run_android_metric_worker(
         return 0
     paths["worker_starting"].unlink(missing_ok=True)
     _recover_android_metric_working_jobs(paths)
+    prune_completed_queue_and_logs(destination)
     diagnostics = CollectorDiagnostics(
         destination,
         run_mode="foreground" if attach_existing else "background",
@@ -741,14 +907,20 @@ def run_android_metric_worker(
         diagnostics=diagnostics,
     )
     processed = processed_reels = collected = unavailable = consecutive_failures = emulator_restarts = 0
+    device_disconnect_streak = 0
+    readiness_failing = False
     ui_timeout_streak = 0
     ui_failed_targets: set[str] = set()
+    surface_stalled_targets: set[str] = set()
+    surface_stall_recoveries = 0
     app_recovery_stage = 0
     next_app_recovery_at = 0.0
     recovery_failed = False
     idle_started = time.monotonic()
     pause_reel_when_idle = False
     idle_pause_attempted = False
+    idle_memory_checked = False
+    initial_cache_trimmed = False
     _write_android_metric_worker_status(
         paths,
         state="running",
@@ -799,13 +971,58 @@ def run_android_metric_worker(
                 else ""
             )
             if _is_android_device_connection_error(readiness_error):
+                readiness_failing = True
+                peer_device_busy = _is_android_device_busy_error(readiness_error)
+                if peer_device_busy:
+                    device_disconnect_streak = 0
+                else:
+                    device_disconnect_streak += 1
                 enricher.reset_connection()
+                recover_emulator = getattr(enricher, "recover_emulator", None)
+                if not peer_device_busy and device_disconnect_streak >= 2 and callable(recover_emulator):
+                    _write_android_metric_worker_status(
+                        paths, state="restarting_emulator", emulator_restarts=emulator_restarts,
+                        device_error=readiness_error, **android_metric_queue_counts(destination),
+                    )
+                    append_collection_log(
+                        destination, "android", "worker_emulator_restart_started",
+                        error=readiness_error, disconnect_streak=device_disconnect_streak,
+                    )
+                    try:
+                        force_reboot = _is_android_adb_command_timeout(readiness_error)
+                        restart_error = str(
+                            (recover_emulator(force_restart=True) if force_reboot else recover_emulator()) or ""
+                        )
+                    except Exception as error:
+                        restart_error = str(error)
+                    if not restart_error:
+                        emulator_restarts += 1
+                        device_disconnect_streak = 0
+                        readiness_failing = False
+                        consecutive_failures = 0
+                        append_collection_log(
+                            destination, "android", "worker_emulator_restarted",
+                            emulator_restarts=emulator_restarts,
+                        )
+                        _write_android_metric_worker_status(
+                            paths, state="running", emulator_restarts=emulator_restarts,
+                            device_error="", **android_metric_queue_counts(destination),
+                        )
+                        continue
+                    append_collection_log(
+                        destination, "android", "worker_emulator_restart_failed",
+                        error=restart_error,
+                    )
+                    readiness_error = restart_error
                 _write_android_metric_worker_status(
-                    paths, state="waiting_for_device", device_error=readiness_error,
-                    **android_metric_queue_counts(destination),
+                    paths, state="waiting_for_device", emulator_restarts=emulator_restarts,
+                    device_error=readiness_error, **android_metric_queue_counts(destination),
                 )
                 time.sleep(max(0.1, ANDROID_DEVICE_RECONNECT_SECONDS))
                 continue
+            if readiness_failing:
+                readiness_failing = False
+                device_disconnect_streak = 0
             if readiness_error:
                 _defer_android_worker_recovery(paths, readiness_error, **android_metric_queue_counts(destination))
                 recovery_failed = True
@@ -824,6 +1041,19 @@ def run_android_metric_worker(
                         append_collection_log(destination, "android", "reel_paused_for_queue_idle")
                 merge = apply_completed_android_metric_jobs(destination)
                 counts = android_metric_queue_counts(destination)
+                if not counts["pending"] and not counts["working"] and not idle_memory_checked:
+                    idle_memory_checked = True
+                    proactive_restart = getattr(enricher, "proactive_restart_if_memory_high", None)
+                    if callable(proactive_restart):
+                        try:
+                            if proactive_restart():
+                                emulator_restarts += 1
+                                append_collection_log(
+                                    destination, "android", "worker_emulator_proactive_memory_restart",
+                                    emulator_restarts=emulator_restarts,
+                                )
+                        except Exception:
+                            pass
                 deferred_ui_job = next((
                     queued_job for pending in paths["pending"].glob("*.json")
                     if (queued_job := _read_android_metric_job(pending))
@@ -837,6 +1067,7 @@ def run_android_metric_worker(
                     collected=collected,
                     unavailable=unavailable,
                     consecutive_failures=consecutive_failures,
+                    emulator_restarts=emulator_restarts,
                     **counts,
                     completed_applied=merge["applied"],
                     completed_updated=merge["updated"],
@@ -850,6 +1081,7 @@ def run_android_metric_worker(
             idle_started = time.monotonic()
             pause_reel_when_idle = False
             idle_pause_attempted = False
+            idle_memory_checked = False
             working_path, job = claimed
             tag_job_kind = str(job.get("kind") or "")
             if tag_job_kind == "app_restart":
@@ -885,6 +1117,35 @@ def run_android_metric_worker(
                 if _android_view_target_is_collected(destination, target):
                     working_path.unlink(missing_ok=True)
                     continue
+                if _is_android_device_connection_error(result.error):
+                    device_disconnect_streak += 1
+                    _requeue_android_metric_job(paths, working_path, job, result.error)
+                    reset_connection = getattr(enricher, "reset_connection", None)
+                    if callable(reset_connection):
+                        reset_connection()
+                    counts = android_metric_queue_counts(destination)
+                    _write_android_metric_worker_status(
+                        paths,
+                        state="waiting_for_device",
+                        processed=processed,
+                        collected=collected,
+                        unavailable=unavailable,
+                        consecutive_failures=0,
+                        emulator_restarts=emulator_restarts,
+                        device_error=result.error,
+                        **counts,
+                    )
+                    append_collection_log(
+                        destination,
+                        "android",
+                        "worker_waiting_for_device",
+                        job_kind=tag_job_kind,
+                        error=result.error,
+                        retry_seconds=ANDROID_DEVICE_RECONNECT_SECONDS,
+                    )
+                    time.sleep(max(0.1, ANDROID_DEVICE_RECONNECT_SECONDS))
+                    continue
+                device_disconnect_streak = 0
                 job["attempts"] = max(0, int(job.get("attempts", 0) or 0)) + 1
                 if (
                     exact_nonnegative_integer(result.metrics.get("view_count")) is None
@@ -948,6 +1209,7 @@ def run_android_metric_worker(
                     )
                     print(f"Android hashtag post-count worker failed: {error}", file=sys.stderr)
                 if _is_android_device_connection_error(hashtag_error):
+                    device_disconnect_streak += 1
                     _requeue_android_metric_job(paths, working_path, job, hashtag_error)
                     reset_connection = getattr(enricher, "reset_connection", None)
                     if callable(reset_connection):
@@ -960,6 +1222,7 @@ def run_android_metric_worker(
                         collected=collected,
                         unavailable=unavailable,
                         consecutive_failures=0,
+                        emulator_restarts=emulator_restarts,
                         device_error=hashtag_error,
                         **counts,
                     )
@@ -973,6 +1236,7 @@ def run_android_metric_worker(
                     )
                     time.sleep(max(0.1, ANDROID_DEVICE_RECONNECT_SECONDS))
                     continue
+                device_disconnect_streak = 0
                 if hashtag_rows:
                     write_hashtag_post_counts(destination, hashtag_rows)
                     collected += sum(row.get("status") == "collected" for row in hashtag_rows)
@@ -1033,6 +1297,7 @@ def run_android_metric_worker(
             )
             device_connection_error = ""
             ui_dump_timeout_error = ""
+            surface_stall_error = ""
             ui_read_attempted = False
             while normal_attempts < ANDROID_METRIC_MAX_ATTEMPTS_PER_REEL:
                 attempts += 1
@@ -1083,6 +1348,15 @@ def run_android_metric_worker(
                         job["ui_timeout_attempts"] = ui_timeout_attempts
                     job["last_ui_error"] = result.error
                     ui_dump_timeout_error = result.error
+                    break
+                stall_requeues = max(0, int(job.get("surface_stall_requeues", 0) or 0))
+                if _is_android_surface_stall_error(result.error) and stall_requeues < 6:
+                    infrastructure_attempts += 1
+                    normal_attempts -= 1
+                    job["infrastructure_attempts"] = infrastructure_attempts
+                    job["surface_stall_requeues"] = stall_requeues + 1
+                    job["last_ui_error"] = result.error
+                    surface_stall_error = result.error
                     break
                 if _is_android_device_connection_error(result.error):
                     infrastructure_attempts += 1
@@ -1135,9 +1409,11 @@ def run_android_metric_worker(
                 )
                 if normal_attempts < ANDROID_METRIC_MAX_ATTEMPTS_PER_REEL:
                     time.sleep(max(0.1, float(ui_delay_seconds)))
-            if ui_dump_timeout_error:
+            deferred_ui_error = ui_dump_timeout_error or surface_stall_error
+            if deferred_ui_error:
+                is_surface_stall = bool(surface_stall_error and not ui_dump_timeout_error)
                 diagnostics.finish_media(
-                    "DEFERRED", success=False, error=ui_dump_timeout_error,
+                    "DEFERRED", success=False, error=deferred_ui_error,
                     count_as_failure=False,
                 )
                 ui_read_failures = max(0, int(job.get("ui_read_failures", 0) or 0)) + 1
@@ -1148,11 +1424,14 @@ def run_android_metric_worker(
                 )
                 job["next_attempt_at"] = isoformat_utc(utc_now() + timedelta(seconds=retry_seconds))
                 _requeue_android_metric_job(
-                    paths, working_path, job, ui_dump_timeout_error, to_tail=True,
+                    paths, working_path, job, deferred_ui_error, to_tail=True,
                     show_in_terminal=not attach_existing,
                 )
                 ui_timeout_streak += 1
-                ui_failed_targets.add(str(target.get("url", "")))
+                target_url = str(target.get("url", ""))
+                ui_failed_targets.add(target_url)
+                if is_surface_stall:
+                    surface_stalled_targets.add(target_url)
                 _write_android_metric_worker_status(
                     paths,
                     state="requeued_after_ui_read_failure",
@@ -1164,30 +1443,43 @@ def run_android_metric_worker(
                     distinct_ui_failures=len(ui_failed_targets),
                     ui_read_failures=ui_read_failures,
                     retry_seconds=retry_seconds,
-                    device_error=ui_dump_timeout_error,
+                    device_error=deferred_ui_error,
                     **android_metric_queue_counts(destination),
                 )
                 append_collection_log(
-                    destination, "android", "worker_ui_dump_timeout" if _is_android_ui_dump_timeout(ui_dump_timeout_error) else "worker_ui_unreadable",
-                    url=target.get("url", ""),
-                    error=ui_dump_timeout_error,
+                    destination,
+                    "android",
+                    "worker_ui_dump_timeout" if _is_android_ui_dump_timeout(deferred_ui_error)
+                    else ("worker_surface_stalled" if is_surface_stall else "worker_ui_unreadable"),
+                    url=target_url,
+                    error=deferred_ui_error,
                     consecutive_timeouts=ui_timeout_streak,
                     retry_seconds=retry_seconds,
                     ui_read_failures=ui_read_failures,
                 )
                 # One troublesome Reel must not restart the app repeatedly.
                 # Keep draining other jobs during recovery cooldowns.
-                if (ui_timeout_streak >= 3
-                        and (len(ui_failed_targets) >= 3 or ui_read_failures >= 3)
-                        and time.monotonic() >= next_app_recovery_at):
+                should_recover_ui = (
+                    (ui_timeout_streak >= 2 if is_surface_stall else (
+                        ui_timeout_streak >= 3 and (len(ui_failed_targets) >= 3 or ui_read_failures >= 3)
+                    ))
+                    and time.monotonic() >= next_app_recovery_at
+                )
+                if should_recover_ui:
                     recovery_timeout_seconds = 12.0
                     app_recovery_stage = min(app_recovery_stage + 1, 3)
+                    if is_surface_stall:
+                        surface_stall_recoveries += 1
                     _write_android_metric_worker_status(paths, state="recovering_ui", **android_metric_queue_counts(destination))
                     append_collection_log(destination, "android", "worker_ui_recovery_started", targets=sorted(ui_failed_targets), stage=app_recovery_stage, timeout_seconds=recovery_timeout_seconds)
                     try:
-                        recovery_error = enricher.recover_app(str(target.get("url", "")), timeout_seconds=recovery_timeout_seconds)
+                        recovery_error = enricher.recover_app(target_url, timeout_seconds=recovery_timeout_seconds)
                     except Exception as error:
                         recovery_error = str(error)
+                    escalate_to_emulator = (
+                        (bool(recovery_error) and app_recovery_stage >= 3)
+                        or (is_surface_stall and surface_stall_recoveries >= 3 and (bool(recovery_error) or len(surface_stalled_targets) >= 2))
+                    )
                     if recovery_error:
                         append_collection_log(destination, "android", "worker_ui_recovery_failed", error=recovery_error)
                     else:
@@ -1196,21 +1488,62 @@ def run_android_metric_worker(
                         reset_ui_read_timeout = getattr(enricher, "reset_ui_read_timeout", None)
                         if callable(reset_ui_read_timeout):
                             reset_ui_read_timeout()
+                    recover_emulator = getattr(enricher, "recover_emulator", None)
+                    if escalate_to_emulator and callable(recover_emulator):
+                        escalation_reason = "surface_stall_exhausted" if is_surface_stall else "app_recovery_exhausted"
+                        _write_android_metric_worker_status(
+                            paths, state="restarting_emulator", emulator_restarts=emulator_restarts,
+                            device_error=recovery_error or deferred_ui_error, **android_metric_queue_counts(destination),
+                        )
+                        append_collection_log(
+                            destination, "android", "worker_emulator_restart_started",
+                            reason=escalation_reason, error=recovery_error or deferred_ui_error, stage=max(app_recovery_stage, surface_stall_recoveries),
+                        )
+                        try:
+                            emulator_error = str(recover_emulator(force_restart=True) or "")
+                        except Exception as error:
+                            emulator_error = str(error)
+                        if not emulator_error:
+                            emulator_restarts += 1
+                            recovery_error = ""
+                            app_recovery_stage = 0
+                            surface_stall_recoveries = 0
+                            surface_stalled_targets.clear()
+                            reset_ui_read_timeout = getattr(enricher, "reset_ui_read_timeout", None)
+                            if callable(reset_ui_read_timeout):
+                                reset_ui_read_timeout()
+                            append_collection_log(
+                                destination, "android", "worker_emulator_restarted",
+                                emulator_restarts=emulator_restarts, reason=escalation_reason,
+                            )
+                        else:
+                            recovery_error = emulator_error
+                            append_collection_log(
+                                destination, "android", "worker_emulator_restart_failed",
+                                reason=escalation_reason, error=emulator_error,
+                            )
                     recovery_delay = min(600.0, ANDROID_UI_RECOVERY_COOLDOWN_SECONDS * 2 ** max(0, app_recovery_stage - 1))
                     next_app_recovery_at = time.monotonic() + recovery_delay
                     append_collection_log(destination, "android", "worker_ui_recovery_cooldown", retry_seconds=recovery_delay, app_restarts=app_recovery_stage)
                     ui_failed_targets.clear()
                     ui_timeout_streak = 0
-                    _write_android_metric_worker_status(paths, state="requeued_after_app_restart" if recovery_error else "running", device_error=recovery_error, distinct_ui_failures=0, ui_timeout_streak=0, **android_metric_queue_counts(destination))
+                    _write_android_metric_worker_status(paths, state="requeued_after_app_restart" if recovery_error else "running", emulator_restarts=emulator_restarts, device_error=recovery_error, distinct_ui_failures=0, ui_timeout_streak=0, **android_metric_queue_counts(destination))
                 continue
             ui_timeout_streak = 0
             if ui_read_attempted and result.status == "collected":
                 ui_failed_targets.clear()
+                surface_stalled_targets.clear()
+                surface_stall_recoveries = 0
                 app_recovery_stage = 0
                 reset_ui_read_timeout = getattr(enricher, "reset_ui_read_timeout", None)
                 if callable(reset_ui_read_timeout):
                     reset_ui_read_timeout()
             if device_connection_error:
+                peer_device_busy = _is_android_device_busy_error(device_connection_error)
+                if peer_device_busy:
+                    device_disconnect_streak = 0
+                else:
+                    device_disconnect_streak += 1
                 diagnostics.finish_media(
                     "DEFERRED",
                     success=False,
@@ -1225,6 +1558,45 @@ def run_android_metric_worker(
                 if callable(reset_connection):
                     reset_connection()
                 consecutive_failures = 0
+                recover_emulator = getattr(enricher, "recover_emulator", None)
+                if not peer_device_busy and device_disconnect_streak >= 2 and callable(recover_emulator):
+                    _write_android_metric_worker_status(
+                        paths, state="restarting_emulator", processed=processed,
+                        collected=collected, unavailable=unavailable,
+                        consecutive_failures=consecutive_failures, emulator_restarts=emulator_restarts,
+                        device_error=device_connection_error, **android_metric_queue_counts(destination),
+                    )
+                    append_collection_log(
+                        destination, "android", "worker_emulator_restart_started",
+                        error=device_connection_error, disconnect_streak=device_disconnect_streak,
+                    )
+                    try:
+                        force_reboot = _is_android_adb_command_timeout(device_connection_error)
+                        restart_error = str(
+                            (recover_emulator(force_restart=True) if force_reboot else recover_emulator()) or ""
+                        )
+                    except Exception as error:
+                        restart_error = str(error)
+                    if not restart_error:
+                        emulator_restarts += 1
+                        device_disconnect_streak = 0
+                        readiness_failing = False
+                        append_collection_log(
+                            destination, "android", "worker_emulator_restarted",
+                            emulator_restarts=emulator_restarts,
+                        )
+                        _write_android_metric_worker_status(
+                            paths, state="running", processed=processed,
+                            collected=collected, unavailable=unavailable,
+                            consecutive_failures=consecutive_failures, emulator_restarts=emulator_restarts,
+                            device_error="", **android_metric_queue_counts(destination),
+                        )
+                        continue
+                    append_collection_log(
+                        destination, "android", "worker_emulator_restart_failed",
+                        error=restart_error,
+                    )
+                    device_connection_error = restart_error
                 _write_android_metric_worker_status(
                     paths,
                     state="waiting_for_device",
@@ -1232,6 +1604,7 @@ def run_android_metric_worker(
                     collected=collected,
                     unavailable=unavailable,
                     consecutive_failures=consecutive_failures,
+                    emulator_restarts=emulator_restarts,
                     device_error=device_connection_error,
                     **android_metric_queue_counts(destination),
                 )
@@ -1244,6 +1617,7 @@ def run_android_metric_worker(
                 )
                 time.sleep(max(0.1, ANDROID_DEVICE_RECONNECT_SECONDS))
                 continue
+            device_disconnect_streak = 0
             progress_current, progress_total = android_reel_progress(
                 paths,
                 job,
@@ -1290,6 +1664,14 @@ def run_android_metric_worker(
                 print(terminal_line, flush=True)
             processed += 1
             processed_reels += 1
+            if not initial_cache_trimmed or (ANDROID_CACHE_TRIM_INTERVAL_REELS > 0 and processed_reels % ANDROID_CACHE_TRIM_INTERVAL_REELS == 0):
+                initial_cache_trimmed = True
+                trim_caches = getattr(enricher, "trim_temporary_caches", None)
+                if callable(trim_caches):
+                    try:
+                        trim_caches()
+                    except Exception:
+                        pass
             collected += int(result.status == "collected")
             unavailable += int(result.status != "collected")
             if result.status == "collected":

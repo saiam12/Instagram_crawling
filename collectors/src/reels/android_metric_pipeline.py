@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Sequence
 from .android_metric_policy import (
+    _is_android_adb_command_timeout,
     _is_android_device_connection_error,
+    _is_android_surface_stall_error,
     _is_android_ui_read_failure,
     compare_python_and_android_counts,
     format_android_mismatch,
@@ -145,6 +147,8 @@ class AndroidMetricPipeline:
                         continue
                 attempts = 0
                 infrastructure_attempts = 0
+                surface_stall_attempts = 0
+                device_disconnect_streak = 0
                 mismatch_details: list[str] = []
                 result = AndroidMetricResult(status="unavailable", error="Android retry limit exhausted.")
                 while attempts < ANDROID_METRIC_MAX_ATTEMPTS_PER_REEL:
@@ -168,24 +172,50 @@ class AndroidMetricPipeline:
                         )
                     except Exception as error:
                         result = AndroidMetricResult(status="unavailable", error=str(error)[:500])
-                    if _is_android_ui_read_failure(result.error) or _is_android_device_connection_error(result.error):
+                    is_surface_stall = _is_android_surface_stall_error(result.error) and surface_stall_attempts < 6
+                    if _is_android_ui_read_failure(result.error) or is_surface_stall or _is_android_device_connection_error(result.error):
                         attempts -= 1
                         infrastructure_attempts += 1
                         self.queued += 1
-                        if _is_android_ui_read_failure(result.error):
+                        if _is_android_ui_read_failure(result.error) or is_surface_stall:
+                            device_disconnect_streak = 0
+                            if is_surface_stall:
+                                surface_stall_attempts += 1
                             delay = min(ANDROID_UI_MAX_RETRY_DELAY_SECONDS, ANDROID_UI_RETRY_DELAY_SECONDS * 2 ** min(infrastructure_attempts - 1, 6))
-                            if infrastructure_attempts % 3 == 0:
+                            should_recover_app = (surface_stall_attempts % 2 == 0) if is_surface_stall else (infrastructure_attempts % 3 == 0)
+                            if should_recover_app:
+                                recovery_error = "recover_app unavailable"
                                 recover = getattr(self.enricher, "recover_app", None)
                                 if callable(recover):
-                                    await asyncio.to_thread(recover, str(handoff.record.get("url", "")))
+                                    recovery_error = str(await asyncio.to_thread(recover, str(handoff.record.get("url", ""))) or "")
+                                should_reboot = (bool(recovery_error) and surface_stall_attempts >= 6) if is_surface_stall else (bool(recovery_error) and infrastructure_attempts % 9 == 0)
+                                if should_reboot:
+                                    recover_emulator = getattr(self.enricher, "recover_emulator", None)
+                                    if callable(recover_emulator):
+                                        if not await asyncio.to_thread(recover_emulator, force_restart=True):
+                                            continue
                         else:
+                            device_disconnect_streak += 1
                             delay = ANDROID_DEVICE_RECONNECT_SECONDS
                             reset = getattr(self.enricher, "reset_connection", None)
                             if callable(reset):
                                 await asyncio.to_thread(reset)
+                            if device_disconnect_streak >= 2:
+                                recover_emulator = getattr(self.enricher, "recover_emulator", None)
+                                if callable(recover_emulator):
+                                    force_reboot = _is_android_adb_command_timeout(result.error)
+                                    reboot_result = await (
+                                        asyncio.to_thread(recover_emulator, force_restart=True)
+                                        if force_reboot
+                                        else asyncio.to_thread(recover_emulator)
+                                    )
+                                    if not reboot_result:
+                                        device_disconnect_streak = 0
+                                        continue
                         if await self._wait_or_stop(delay):
                             break
                         continue
+                    device_disconnect_streak = 0
                     if result.status == "collected":
                         mismatches = compare_python_and_android_counts(
                             handoff.record,

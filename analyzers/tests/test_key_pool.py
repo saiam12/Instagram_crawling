@@ -76,6 +76,10 @@ class PoolTests(unittest.TestCase):
             self.assertFalse(self.pool._is_available(combo))
             self.assertLess(self.pool._combo_state(combo)['day_count'], 20)
         with patch('pool.local.time.time', return_value=1013):
+            self.assertFalse(self.pool._is_available(combo))
+        with patch('pool.local.time.time', return_value=1299):
+            self.assertFalse(self.pool._is_available(combo))
+        with patch('pool.local.time.time', return_value=1300):
             self.assertTrue(self.pool._is_available(combo))
 
     def test_daily_quota_persists_and_resets(self):

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -21,6 +23,41 @@ from .android_reel_metrics import AdbAndroidUiDriver, AndroidMetricsError, defau
 COLLECTORS = Path(__file__).resolve().parents[2]
 RUNTIME_DIR = COLLECTORS / 'scripts' / 'android' / 'tools' / 'android-ui'
 STATE_DIR = COLLECTORS / 'runtime' / 'android-ui'
+_MAX_APPIUM_LOG_BYTES = 20 * 1024 * 1024
+
+
+def _terminate_stale_local_server(state_path: Path) -> None:
+    if not state_path.is_file():
+        return
+    try:
+        saved = json.loads(state_path.read_text(encoding='utf-8'))
+        pid = int(saved.get('pid', 0) or 0)
+    except (OSError, ValueError, TypeError):
+        return
+    if pid <= 0 or pid == os.getpid():
+        return
+    if os.name == 'nt':
+        kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+        # PROCESS_TERMINATE (0x0001) | PROCESS_QUERY_LIMITED_INFORMATION (0x1000) | SYNCHRONIZE (0x00100000)
+        handle = kernel32.OpenProcess(0x00101001, False, pid)
+        if not handle:
+            return
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = ctypes.c_ulong(len(buf))
+            if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return
+            if Path(buf.value).name.lower() not in {'node.exe', 'node'}:
+                return
+            kernel32.TerminateProcess(handle, 1)
+            kernel32.WaitForSingleObject(handle, 5000)
+        finally:
+            kernel32.CloseHandle(handle)
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
 
 
 def server_url() -> str:
@@ -81,12 +118,12 @@ def ensure_server(adb_path: Path, url: str | None = None) -> str:
                 check=True, timeout=600, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
             )
         except (OSError, subprocess.SubprocessError) as error:
-            raise AndroidMetricsError(f'Android UI setup failed. Check Node.js 24+ and run {setup}.') from error
+            raise AndroidMetricsError(f'Android UI setup failed. Check Node.js (20.19+, 22.12+, or 24+) and run {setup}.') from error
         if not script.is_file():
             raise AndroidMetricsError(f'Android UI runtime is still missing. Run {setup}.')
     node = shutil.which('node')
     if not node:
-        raise AndroidMetricsError('Node.js 24+ is required. Install Node.js, then run scripts/setup/setup-android-ui.ps1.')
+        raise AndroidMetricsError('Node.js (20.19+, 22.12+, or 24+) is required. Install Node.js, then run scripts/setup/setup-android-ui.ps1.')
     environment = os.environ.copy()
     environment.pop('APPIUM_HOME', None)  # Use the pinned project drivers.
     resolved_adb = Path(adb_path).resolve()
@@ -94,12 +131,28 @@ def ensure_server(adb_path: Path, url: str | None = None) -> str:
         environment['ANDROID_HOME'] = str(resolved_adb.parent.parent)
     java_home = environment.get('JAVA_HOME') or environment.get('ANDROID_STUDIO_JAVA_HOME')
     if not java_home:
-        bundled_java = Path(environment.get('PROGRAMFILES', r'C:\Program Files')) / 'Android' / 'Android Studio' / 'jbr'
-        if (bundled_java / 'bin' / 'java.exe').is_file():
-            java_home = str(bundled_java)
+        java_exe = 'java.exe' if os.name == 'nt' else 'java'
+        candidate_jbrs = [
+            Path(environment.get('PROGRAMFILES', r'C:\Program Files')) / 'Android' / 'Android Studio' / 'jbr',
+        ]
+        local_appdata = environment.get('LOCALAPPDATA', '').strip()
+        if local_appdata:
+            candidate_jbrs.append(Path(local_appdata) / 'Programs' / 'Android Studio' / 'jbr')
+            toolbox_apps = Path(local_appdata) / 'JetBrains' / 'Toolbox' / 'apps'
+            if toolbox_apps.is_dir():
+                candidate_jbrs.extend(sorted(toolbox_apps.glob('AndroidStudio/**/jbr'), reverse=True))
+        for bundled_java in candidate_jbrs:
+            if (bundled_java / 'bin' / java_exe).is_file():
+                java_home = str(bundled_java)
+                break
+    which_java = shutil.which('java')
+    if not java_home and which_java:
+        resolved_java = Path(which_java).resolve()
+        if resolved_java.is_file() and resolved_java.parent.name.lower() == 'bin':
+            java_home = str(resolved_java.parent.parent)
     if java_home:
         environment['JAVA_HOME'] = os.path.expandvars(java_home.strip('"'))
-    elif not shutil.which('java'):
+    elif not which_java:
         raise AndroidMetricsError('Java is required. Set JAVA_HOME to the Android Studio jbr folder.')
     port = parsed.port or 80
     STATE_DIR.mkdir(parents=True, exist_ok=True)
@@ -109,9 +162,16 @@ def ensure_server(adb_path: Path, url: str | None = None) -> str:
     try:
         if ready():
             return url
+        state_path = STATE_DIR / f'server-{port}.json'
+        _terminate_stale_local_server(state_path)
         log_path = STATE_DIR / f'appium-{port}.log'
+        try:
+            if log_path.is_file() and log_path.stat().st_size >= _MAX_APPIUM_LOG_BYTES:
+                log_path.replace(STATE_DIR / f'appium-{port}.log.old')
+        except OSError:
+            pass
         command = [node, str(script), '--address', parsed.hostname, '--port', str(port), '--log-no-colors',
-                   '--allow-insecure=*:session_discovery']
+                   '--log-level', 'info:warn', '--allow-insecure=*:session_discovery']
         if parsed.path and parsed.path != '/':
             command += ['--base-path', parsed.path]
         with log_path.open('ab') as log:
@@ -119,7 +179,7 @@ def ensure_server(adb_path: Path, url: str | None = None) -> str:
                                        stdout=log, stderr=subprocess.STDOUT,
                                        creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         state = {'pid': process.pid, 'server_url': url, 'node': node, 'script': str(script)}
-        (STATE_DIR / f'server-{port}.json').write_text(json.dumps(state, indent=2), encoding='utf-8')
+        state_path.write_text(json.dumps(state, indent=2), encoding='utf-8')
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline and process.poll() is None:
             if ready():
@@ -165,7 +225,7 @@ class UiAutomatorSession:
                 raise
             self.session_id = str(result['sessionId'])
             http_request(self.url, 'POST', f'/session/{self.session_id}/appium/settings',
-                         {'settings': {'waitForIdleTimeout': 500, 'waitForSelectorTimeout': 0}})
+                         {'settings': {'waitForIdleTimeout': 0, 'waitForSelectorTimeout': 0}})
         except Exception as error:
             self.reset_session()
             if isinstance(error, AndroidMetricsError):
@@ -187,8 +247,9 @@ class UiAutomatorSession:
             if not isinstance(value, str):
                 raise AndroidMetricsError('UIAutomator returned no screen source.')
             return value
-        except AndroidMetricsError:
-            self.reset_session()
+        except AndroidMetricsError as error:
+            unreachable = error.__cause__ is not None and not isinstance(error.__cause__, HTTPError)
+            self.reset_session(server_unreachable=unreachable)
             raise
 
     def _find_late_startup(self):
@@ -207,12 +268,14 @@ class UiAutomatorSession:
                 pass
             time.sleep(.5)
 
-    def reset_session(self):
+    def reset_session(self, *, server_unreachable: bool = False):
         """Drop stale instrumentation without letting another worker navigate."""
         session_id, self.session_id = self.session_id, ''
+        if server_unreachable:
+            return
         try:
             if session_id:
-                http_request(self.url, 'DELETE', f'/session/{session_id}', timeout=30)
+                http_request(self.url, 'DELETE', f'/session/{session_id}', timeout=5)
         except AndroidMetricsError:
             pass
 
@@ -226,11 +289,14 @@ class UiAutomatorSession:
 
 
 class PersistentAndroidUiDriver(AdbAndroidUiDriver):
+    _EMPTY_DUMP_RESET_THRESHOLD = 3
+
     def __init__(self, adb_path=None, device_id=None, *, diagnostics=None):
         super().__init__(adb_path, device_id, diagnostics=diagnostics)
         self._client = UiAutomatorSession(self.adb_path, self.device_id)
         self._last_xml = ''
         self._reuse_xml_once = None
+        self._consecutive_empty_dumps = 0
 
     @property
     def requires_ready_check(self):
@@ -247,6 +313,11 @@ class PersistentAndroidUiDriver(AdbAndroidUiDriver):
         started = time.monotonic()
         try:
             source = self._client.source(timeout_seconds=min(15, timeout_seconds or 15))
+        except AndroidMetricsError as error:
+            self._invalidate_snapshot()
+            self._consecutive_empty_dumps = 0
+            raise AndroidMetricsError(f'UIAutomator returned an empty or unreadable screen. Persistent session: {error}') from error
+        try:
             root = ElementTree.fromstring(source)
             if root.tag != 'hierarchy' or not list(root):
                 raise ValueError('No Android UI nodes')
@@ -254,12 +325,16 @@ class PersistentAndroidUiDriver(AdbAndroidUiDriver):
                 if node.tag != 'hierarchy':
                     node.attrib.setdefault('class', node.tag)
                     node.tag = 'node'
+            self._consecutive_empty_dumps = 0
             self._last_xml = ElementTree.tostring(root, encoding='unicode')
             if self.diagnostics is not None:
                 self.diagnostics.emit('PERSISTENT_UI_READ', duration_ms=round((time.monotonic()-started)*1000, 1))
             return self._last_xml
-        except (AndroidMetricsError, ElementTree.ParseError, ValueError) as error:
-            self.reset_ui_automation()
+        except (ElementTree.ParseError, ValueError) as error:
+            self._invalidate_snapshot()
+            self._consecutive_empty_dumps += 1
+            if self._consecutive_empty_dumps >= self._EMPTY_DUMP_RESET_THRESHOLD:
+                self.reset_ui_automation()
             raise AndroidMetricsError(f'UIAutomator returned an empty or unreadable screen. Persistent session: {error}') from error
 
     def _invalidate_snapshot(self):
@@ -284,6 +359,7 @@ class PersistentAndroidUiDriver(AdbAndroidUiDriver):
 
     def reset_ui_automation(self):
         self._invalidate_snapshot()
+        self._consecutive_empty_dumps = 0
         self._client.reset_session()
         return True
 
@@ -292,6 +368,7 @@ class PersistentAndroidUiDriver(AdbAndroidUiDriver):
 
     def close(self):
         self._invalidate_snapshot()
+        self._consecutive_empty_dumps = 0
         self._client.close()
 
 

@@ -22,9 +22,11 @@ if ($health) {
 }
 if (-not $health) {
     $server = Join-Path $PSScriptRoot 'backend\server.py'
+    $outLog = if ($Port -eq 8765) { 'server.out.log' } else { "server-$Port.out.log" }
+    $errLog = if ($Port -eq 8765) { 'server.err.log' } else { "server-$Port.err.log" }
     $arguments = @('-u', '-B', ('"' + $server + '"'), '--port', "$Port", '--data-dir', ('"' + $DataDir + '"'))
     $process = Start-Process -FilePath $python -ArgumentList $arguments -WorkingDirectory $PSScriptRoot -WindowStyle Hidden -PassThru `
-        -RedirectStandardOutput (Join-Path $runtime 'server.out.log') -RedirectStandardError (Join-Path $runtime 'server.err.log')
+        -RedirectStandardOutput (Join-Path $runtime $outLog) -RedirectStandardError (Join-Path $runtime $errLog)
     $deadline = (Get-Date).AddSeconds(20)
     do {
         Start-Sleep -Milliseconds 300
@@ -32,7 +34,7 @@ if (-not $health) {
         if ($process.HasExited -and -not $health) { break }
     } while (-not $health -and (Get-Date) -lt $deadline)
     if (-not $health -or $health.app -ne 'collector-monitor') {
-        throw "Monitor did not start. Check $runtime\server.err.log or choose another -Port."
+        throw "Monitor did not start. Check $runtime\$errLog or choose another -Port."
     }
 }
 Write-Host "Collector Monitor: $url"

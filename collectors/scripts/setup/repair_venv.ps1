@@ -18,7 +18,7 @@ $stamp = Join-Path $venv '.requirements.sha256'
 $hasher = [System.Security.Cryptography.SHA256]::Create()
 try { $requirementsHash = [BitConverter]::ToString($hasher.ComputeHash([IO.File]::ReadAllBytes($requirements))) }
 finally { $hasher.Dispose() }
-$probe = 'import sys, playwright.sync_api, playwright.async_api; sys.exit(0 if sys.version_info >= (3, 12) and sys.prefix != sys.base_prefix else 1)'
+$probe = 'import sys, playwright.sync_api, playwright.async_api, yt_dlp, requests, httpx, google.genai, pydantic, dotenv, openpyxl; sys.exit(0 if sys.version_info >= (3, 12) and sys.prefix != sys.base_prefix else 1)'
 $healthy = $false
 if ($IfNeeded -and (Test-Path -LiteralPath $python -PathType Leaf)) {
     try {

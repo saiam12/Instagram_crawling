@@ -35,7 +35,7 @@ def run(status=False):
                                 output_dir=ANALYZER / "output" / "guides")
     except Exception:
         guide = {"state": "failed", "kind": "videos", "videos": [], "completed": 0,
-                 "message": "가이드 영상을 생성하지 못했습니다. 참고 사례 3개 이상·Antigravity 한도·영상 변환 환경을 확인하세요. 자동 재전송하지 않았습니다."}
+                 "message": "가이드 영상을 생성하지 못했습니다. 참고 사례 3개 이상·Antigravity 한도·영상 변환 환경을 확인하세요."}
     return {"provider": "antigravity-sheets", "model": GUIDE_AGENT, "guide": guide}
 
 

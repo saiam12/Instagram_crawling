@@ -35,7 +35,7 @@ class PersistentAndroidTests(unittest.TestCase):
             self.assertFalse(caps['appium:autoLaunch'])
             self.assertEqual(caps['appium:udid'], 'chosen-device')
             settings = next(c for c in request.call_args_list if c.args[2].endswith('/appium/settings'))
-            self.assertEqual(settings.args[3]['settings']['waitForIdleTimeout'], 500)
+            self.assertEqual(settings.args[3]['settings']['waitForIdleTimeout'], 0)
             self.assertEqual(sum(c.args[2] == '/session' for c in request.call_args_list), 1)
             client.close()
             lease.release.assert_called_once()
@@ -117,14 +117,28 @@ class PersistentAndroidTests(unittest.TestCase):
         self.assertEqual(nodes[0].text, 'author')
         self.assertEqual(nodes[0].class_name, 'android.widget.TextView')
 
-    def test_invalid_source_is_retryable_and_not_used_as_metrics(self):
+    def test_invalid_source_is_retryable_and_resets_session_only_after_repeated_empty_dumps(self):
         m = self.backend()
         driver = m.PersistentAndroidUiDriver(Path('adb.exe'), 'chosen-device')
         driver._client = Mock()
-        driver._client.source.return_value = '<hierarchy />'
-        with self.assertRaisesRegex(android.AndroidMetricsError, 'empty or unreadable screen'):
-            driver.dump_ui()
-        driver._client.reset_session.assert_called()
+        valid = '<hierarchy><android.widget.TextView text="author" resource-id="com.instagram.android:id/clips_author_username" bounds="[0,0][10,10]" /></hierarchy>'
+        driver._client.source.side_effect = ['<hierarchy />', '<hierarchy />', valid, '<hierarchy />', '<hierarchy />', '<hierarchy />']
+
+        # First two transient empty dumps must NOT tear down the live UiAutomator2 session.
+        for _ in range(2):
+            with self.assertRaisesRegex(android.AndroidMetricsError, 'empty or unreadable screen'):
+                driver.dump_ui()
+        driver._client.reset_session.assert_not_called()
+
+        # A valid read clears the empty-dump streak.
+        self.assertIn('clips_author_username', driver.dump_ui())
+        driver._client.reset_session.assert_not_called()
+
+        # Three consecutive empty dumps indicate a poisoned accessibility state and reset the session.
+        for _ in range(3):
+            with self.assertRaisesRegex(android.AndroidMetricsError, 'empty or unreadable screen'):
+                driver.dump_ui()
+        driver._client.reset_session.assert_called_once_with()
 
     def test_ui_reset_retains_device_ownership_until_final_close(self):
         m = self.backend()
@@ -208,3 +222,72 @@ class PersistentAndroidTests(unittest.TestCase):
                 self.assertEqual(browser.run_android_metric_worker(directory, attach_existing=False), 1)
             enricher.enrich.assert_not_called()
             self.assertEqual(browser.android_metric_queue_counts(directory)['pending'], 1)
+
+    def test_ensure_server_rotates_oversized_appium_log_and_kills_stale_hung_server(self):
+        import json
+        m = self.backend()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'node_modules/appium/build/lib/main.js'
+            script.parent.mkdir(parents=True)
+            script.write_text('// appium')
+            state_dir = root / 'state'
+            state_dir.mkdir(parents=True)
+            (state_dir / 'server-4723.json').write_text(
+                json.dumps({'pid': 43210, 'server_url': 'http://127.0.0.1:4723', 'script': str(script)}),
+                encoding='utf-8',
+            )
+            oversized_log = state_dir / 'appium-4723.log'
+            oversized_log.write_bytes(b'x' * 1024)
+
+            lock = Mock()
+            lock.acquire.return_value = True
+            process = Mock(pid=56789)
+            process.poll.return_value = None
+            killed_pids: list[int] = []
+
+            with patch.object(m, 'RUNTIME_DIR', root), \
+                 patch.object(m, 'STATE_DIR', state_dir), \
+                 patch.object(m, '_MAX_APPIUM_LOG_BYTES', 512, create=True), \
+                 patch.object(m, '_terminate_stale_local_server', side_effect=lambda p: killed_pids.append(43210)) as reap, \
+                 patch.object(m, 'http_request', side_effect=[{'ready': False}, {'ready': False}, {'ready': True}]), \
+                 patch.object(m.subprocess, 'Popen', return_value=process), \
+                 patch.object(m.shutil, 'which', return_value='node.exe'), \
+                 patch.object(m, '_process_lock', return_value=lock):
+                self.assertEqual(m.ensure_server(Path('adb.exe')), 'http://127.0.0.1:4723')
+            reap.assert_called_once()
+            self.assertEqual(killed_pids, [43210])
+            self.assertTrue((state_dir / 'appium-4723.log.old').is_file())
+            self.assertEqual((state_dir / 'appium-4723.log.old').stat().st_size, 1024)
+
+    def test_unreachable_source_skips_blocking_delete_session_while_http_error_uses_fast_delete(self):
+        m = self.backend()
+        client = m.UiAutomatorSession(Path('adb.exe'), 'chosen-device')
+        client.session_id = 'dead-socket-session'
+        client._lease = Mock()
+        transport_err = android.AndroidMetricsError('UIAutomator connection unavailable: timed out')
+        transport_err.__cause__ = TimeoutError('timed out')
+
+        with patch.object(m, 'http_request', side_effect=transport_err) as req:
+            with self.assertRaises(android.AndroidMetricsError):
+                client.source(timeout_seconds=1)
+        deletes = [c for c in req.call_args_list if c.args[1] == 'DELETE']
+        self.assertEqual(deletes, [])
+        self.assertEqual(client.session_id, '')
+
+        client.session_id = 'stale-http-session'
+        from urllib.error import HTTPError
+        http_err = android.AndroidMetricsError('UIAutomator HTTP 404: invalid session id')
+        http_err.__cause__ = HTTPError('http://127.0.0.1:4723', 404, 'Not Found', None, None)
+        calls = []
+        def fake_http(url, method, path, payload=None, **kwargs):
+            calls.append((method, path, kwargs.get('timeout')))
+            if method == 'GET':
+                raise http_err
+            return None
+        with patch.object(m, 'http_request', side_effect=fake_http):
+            with self.assertRaises(android.AndroidMetricsError):
+                client.source(timeout_seconds=1)
+        delete_calls = [c for c in calls if c[0] == 'DELETE']
+        self.assertEqual(len(delete_calls), 1)
+        self.assertLessEqual(delete_calls[0][2], 5)

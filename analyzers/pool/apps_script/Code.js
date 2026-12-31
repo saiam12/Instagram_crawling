@@ -14,7 +14,10 @@ const SETTINGS_HEADERS = ['키 별칭', '담당자', '모델', 'RPM 한도', 'RP
   '사용 여부', '비고', '초기 집계일', '초기 사용량'];
 
 function dayAt(now) {
-  return Utilities.formatDate(new Date(now), 'Asia/Seoul', 'yyyy-MM-dd');
+  return Utilities.formatDate(new Date(now), 'America/Los_Angeles', 'yyyy-MM-dd');
+}
+function sheetDayValue(value) {
+  return value instanceof Date ? Utilities.formatDate(value, 'Asia/Seoul', 'yyyy-MM-dd') : String(value || '');
 }
 function timeAt(now) {
   return Utilities.formatDate(new Date(now), 'Asia/Seoul', 'HH:mm:ss');
@@ -40,15 +43,16 @@ function retryNote(existing, retryAt) {
   return text + (retryAt ? (text ? '\n' : '') + 'KEY_POOL_RETRY_AT:' + retryAt : '');
 }
 function migrateRequestSchema(sheet) {
-  const headers = () => sheet.getRange(5, 1, 1, Math.min(17, sheet.getMaxColumns())).getDisplayValues()[0];
-  const find = prefix => headers().findIndex(value => String(value).startsWith(prefix)) + 1;
+  const readHeaders = () => sheet.getRange(5, 1, 1, Math.min(17, sheet.getMaxColumns())).getDisplayValues()[0];
+  let currentHeaders = readHeaders();
+  const find = prefix => currentHeaders.findIndex(value => String(value).startsWith(prefix)) + 1;
   if (find('모델') !== 4 && find('프로젝트 별칭') === 0) throw new Error('요청 기록 열 구성을 확인하세요.');
   let changed = false;
   const projectColumn = find('프로젝트 별칭');
-  if (projectColumn) { sheet.deleteColumn(projectColumn); changed = true; }
+  if (projectColumn) { sheet.deleteColumn(projectColumn); currentHeaders = readHeaders(); changed = true; }
   const dayColumn = find('집계일');
   if (!dayColumn) throw new Error('집계일 열이 없습니다.');
-  if (dayColumn !== 5) { sheet.moveColumns(sheet.getRange(1, dayColumn, sheet.getMaxRows(), 1), 5); changed = true; }
+  if (dayColumn !== 5) { sheet.moveColumns(sheet.getRange(1, dayColumn, sheet.getMaxRows(), 1), 5); currentHeaders = readHeaders(); changed = true; }
   const retryColumn = find('재시도 가능');
   if (retryColumn) {
     const count = sheet.getLastRow() - FIRST_ROW + 1;
@@ -57,7 +61,7 @@ function migrateRequestSchema(sheet) {
       const limitRange = sheet.getRange(FIRST_ROW, find('제한 종류'), count, 1);
       limitRange.setNotes(limitRange.getNotes().map((row, i) => [retryNote(row[0], deadlines[i][0])]));
     }
-    sheet.deleteColumn(retryColumn); changed = true;
+    sheet.deleteColumn(retryColumn); currentHeaders = readHeaders(); changed = true;
   }
   const countColumn = find('후보 선택 전 요청 수');
   if (countColumn) { sheet.deleteColumn(countColumn); changed = true; }
@@ -91,6 +95,9 @@ function readRows(sheet, width) {
 function migrateSettingsSchema(sheet) {
   const headers = sheet.getRange(5, 1, 1, 10).getDisplayValues()[0];
   const migrated = headers[0] === '프로젝트 별칭' && headers[1] === '키 별칭';
+  if (!migrated && SETTINGS_HEADERS.every((header, index) => headers[index] === header)) {
+    return false;
+  }
   if (migrated) {
     const count = sheet.getLastRow() - FIRST_ROW + 1;
     if (count > 0) {
@@ -118,7 +125,7 @@ function settingsFrom(rows) {
     const pair = groupKey(label, model);
     if (seen.has(pair)) throw new Error('키 별칭 + 모델 설정이 중복되었습니다.');
     seen.add(pair);
-    const baselineDay = r[7] instanceof Date ? dayAt(r[7]) : (r[7] || '');
+    const baselineDay = r[7] instanceof Date ? sheetDayValue(r[7]) : (r[7] || '');
     const baseline = r[8] === '' || r[8] == null ? 0 : r[8];
     if (!Number.isInteger(baseline) || baseline < 0 || (baseline > 0 && !/^\d{4}-\d{2}-\d{2}$/.test(baselineDay)))
       throw new Error('초기 사용량은 0 이상 정수, 초기 집계일은 YYYY-MM-DD로 입력하세요.');
@@ -132,8 +139,8 @@ function statsFor(c, logs, now) {
   const rows = logs.filter(r => r[2] === c.project && r[3] === c.model);
   const active = rows.filter(r => BUSY.has(r[7]) &&
     (timestampMillis(r[6]) || timestampMillis(r[5])) > now - RESERVATION_LEASE_MS);
-  // Sheets가 YYYY-MM-DD 문자열을 Date로 자동 변환해도 같은 한국 날짜로 집계한다.
-  const today = rows.filter(r => (r[4] instanceof Date ? dayAt(r[4]) : String(r[4])) === day);
+  // Sheets가 YYYY-MM-DD 문자열을 Date로 자동 변환해도 기록된 날짜 문자열 그대로 비교한다.
+  const today = rows.filter(r => sheetDayValue(r[4]) === day);
   return {
     count: today.filter(r => COUNTED.has(r[7])).length + (c.baselineDay === day ? c.baseline : 0),
     // 날짜가 바뀌어도 실제 진행 중인 분석은 계속 사용중이다.
@@ -211,6 +218,7 @@ function acquire(sheet, config, logs, body, now) {
   selectRows(rows);
   range.setValues(rows); // 미선택 후보 즉시 해제, 선택 후보만 사용중
   SpreadsheetApp.flush();
+  if (logs !== sheet.rows) logs.push(...rows);
   return replyFrom(rows);
 }
 function finish(sheet, logs, body, now) {
@@ -228,7 +236,7 @@ function finish(sheet, logs, body, now) {
   });
   row[11] = Number.isInteger(body.error_code) ? body.error_code : '';
   row[12] = ['일일', '일시'].includes(body.limit) ? body.limit : '없음';
-  row.retryAt = row[12] === '일시' ? new Date(now + Math.max(1, Math.min(86400, Number(body.retry_seconds) || 60)) * 1000).toISOString() : '';
+  row.retryAt = row[12] === '일시' ? new Date(now + Math.max(1, Math.min(86400, Number(body.retry_seconds) || 300)) * 1000).toISOString() : '';
   sheet.getRange(FIRST_ROW + index, 1, 1, LOG_WIDTH).setValues([row]);
   sheet.getRange(FIRST_ROW + index, 13).setNote(retryNote(sheet.getRange(FIRST_ROW + index, 13).getNote(), row.retryAt));
   SpreadsheetApp.flush();
@@ -398,6 +406,7 @@ function doPost(e) {
     migrateSettingsSchema(settings);
     migrateRequestSchema(log);
     const logs = readRows(log, LOG_WIDTH), now = Date.now();
+    let cachedConfig = null;
     // 설정 오류가 생겨도 이미 진행 중인 예약은 해제할 수 있어야 한다.
     if (body.action === 'finish') result = finish(log, logs, body, now);
     else if (body.action === 'heartbeat') result = heartbeat(log, logs, body, now);
@@ -418,15 +427,16 @@ function doPost(e) {
       }));
     }
     else {
-      const config = settingsFrom(readRows(settings, 9));
-      result = body.action === 'acquire' ? acquire(log, config, logs, body, now) : {ok: true};
+      cachedConfig = settingsFrom(readRows(settings, 9));
+      result = body.action === 'acquire' ? acquire(log, cachedConfig, logs, body, now) : {ok: true};
     }
-    // 요청 기록이 원본이다. 현황 갱신 실패가 성공한 예약/종료를 취소하지 않는다.
-    try {
-      const config = settingsFrom(readRows(settings, 9));
-      result.rows = refreshOverview(book, config, readRows(log, LOG_WIDTH), now);
-      log.getRange('N5').setValue('후보 선택 전 잔여량');
-    } catch (_) { result.overview_pending = true; }
+    // 요청 기록이 원본이다. 현황 갱신 실패가 성공한 예약/종료를 취소하지 않는다. heartbeat는 현황 재집계를 생략한다.
+    if (body.action !== 'heartbeat') {
+      try {
+        const config = cachedConfig || settingsFrom(readRows(settings, 9));
+        result.rows = refreshOverview(book, config, logs, now);
+      } catch (_) { result.overview_pending = true; }
+    }
   } catch (err) {
     result = {ok: false, error: String(err.message)};
   } finally {

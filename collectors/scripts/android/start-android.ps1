@@ -93,11 +93,17 @@ if (-not $device) {
             if ($availableAvds.Count -eq 0) {
                 throw 'No AVD is installed. Create one in Android Studio Device Manager.'
             }
-            if ($availableAvds.Count -gt 1 -and $NoWindow) {
+            if ('Small_Phone' -in $availableAvds) {
+                $Avd = 'Small_Phone'
+                Write-Host "Defaulted Android AVD: $Avd (override with -Avd NAME)"
+            }
+            elseif ($availableAvds.Count -gt 1 -and $NoWindow) {
                 throw "Create an AVD in Android Studio Device Manager, or choose one with -Avd NAME. Available AVDs: $($availableAvds -join ', ')"
             }
-            $Avd = $availableAvds[0]
-            Write-Host "Auto-selected Android AVD: $Avd (override with -Avd NAME)"
+            else {
+                $Avd = $availableAvds[0]
+                Write-Host "Auto-selected Android AVD: $Avd (override with -Avd NAME)"
+            }
         }
         if ($Avd -notin $availableAvds) {
             throw "AVD '$Avd' does not exist. Available AVDs: $($availableAvds -join ', ')"
@@ -153,11 +159,17 @@ if (-not $instagramPackage) {
 $env:INSTAGRAM_ANDROID_DEVICE_ID = $device
 $avdName = $null
 if ($device -match '^emulator-\d+$') {
+    & $adbPath -s $device shell "svc power stayon true >/dev/null 2>&1; wm dismiss-keyguard >/dev/null 2>&1; input keyevent 224 >/dev/null 2>&1; settings put system screen_off_timeout 2147483647 >/dev/null 2>&1; settings put global window_animation_scale 0 >/dev/null 2>&1; settings put global transition_animation_scale 0 >/dev/null 2>&1; settings put global animator_duration_scale 0 >/dev/null 2>&1 || true" 2>$null | Out-Null
     $avdName = (& $adbPath -s $device emu avd name 2>$null | Where-Object { $_ -and $_ -ne 'OK' } | Select-Object -First 1)
 }
 if ($avdName) {
+    $avdName = $avdName.ToString().Trim()
+    $env:INSTAGRAM_ANDROID_AVD = $avdName
     Write-Host "Android ready: $device (AVD: $avdName)"
 }
 else {
+    if ($Avd -and $device -match '^emulator-\d+$') {
+        $env:INSTAGRAM_ANDROID_AVD = $Avd
+    }
     Write-Host "Android ready: $device"
 }

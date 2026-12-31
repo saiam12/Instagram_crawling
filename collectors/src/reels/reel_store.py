@@ -24,8 +24,18 @@ def open_csv_snapshot(path: Path, *, wait_seconds: float = 30.0):
         with path.open("r", newline="", encoding="utf-8-sig") as stream:
             yield stream
         return
-    with path.open("r", newline="", encoding="utf-8-sig") as file:
-        contents = file.read()
+    deadline = time.monotonic() + max(0.0, float(wait_seconds))
+    attempt = 0
+    while True:
+        try:
+            with path.open("r", newline="", encoding="utf-8-sig") as file:
+                contents = file.read()
+            break
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            attempt += 1
+            time.sleep(min(0.25, 0.05 * attempt))
     with io.StringIO(contents, newline="") as stream:
         yield stream
 

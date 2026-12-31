@@ -36,8 +36,28 @@ def _state_path(data_root: Path) -> Path:
 
 def _analysis_output_path(data_root: Path) -> Path:
     if data_root.parent.name == ".datasets":
+        if data_root.name not in ("", "fashion"):
+            return data_root.parent.parent / f"{data_root.name}_reel_analysis.json"
         return data_root.parent.parent / "reel_analysis.json"
     return data_root / "reel_analysis.json"
+
+
+def _is_analysis_output_file(path: Path) -> bool:
+    return path.name == "reel_analysis.json" or path.name.endswith("_reel_analysis.json")
+
+
+def _resolve_analysis_data_root(path: Path, explicit_root: Path | None = None) -> Path:
+    if explicit_root is not None:
+        return explicit_root
+    if path.name.endswith("_reel_analysis.json") and path.name != "reel_analysis.json":
+        domain = path.name[: -len("_reel_analysis.json")]
+        candidate = path.parent / ".datasets" / domain
+        if candidate.is_dir():
+            return candidate
+    fashion_candidate = path.parent / ".datasets" / "fashion"
+    if fashion_candidate.is_dir():
+        return fashion_candidate
+    return path.parent
 
 
 async def _run_reel_insights(data_root: Path, repo_root: Path) -> None:
@@ -126,49 +146,91 @@ def _load_json(path: Path, default: Any) -> Any:
         return default
 
 
-def _write_json_atomic(path: Path, value: Any) -> None:
+def _enrich_analysis_items(value: list[Any], data_root: Path) -> list[Any]:
+    sources: dict[str, dict[str, str]] = {}
+    for source in _read_rows(data_root):
+        normalized = normalize_reel_url(source.get("url"))
+        if normalized:
+            sources[normalized["shortcode"]] = source
+    dict_indices: list[int] = []
+    dict_items: list[dict[str, Any]] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            continue
+        source = sources.get(str(item.get("reel_id") or ""))
+        if source is not None:
+            for field in ("korean", "korean_source", "account_country"):
+                item[field] = source.get(field)
+        dict_indices.append(idx)
+        dict_items.append(item)
+    if dict_items:
+        overridden = apply_korean_overrides(dict_items, data_root)
+        for item, updated in zip(dict_items, overridden):
+            item.update(updated)
+            item["korean"] = record_is_korean(item)
+            if isinstance(item.get("analysis"), dict):
+                item["analysis"]["korean"] = item["korean"]
+    return value
+
+
+def _write_json_atomic(path: Path, value: Any, *, data_root: Path | None = None) -> None:
+    from .reel_store import replace_file_with_retry
+
+    is_analysis = _is_analysis_output_file(path)
     lock = None
-    if path.name == "reel_analysis.json":
+    if is_analysis:
         from .process_lock import AtomicProcessLock
         lock = AtomicProcessLock(path.with_suffix(".classification.lock"), wait_seconds=30)
         if not lock.acquire():
             raise RuntimeError("Analysis storage is busy")
     try:
-        if path.name == "reel_analysis.json" and value is None:
-            value = _load_json(path, [])
-        if path.name == "reel_analysis.json" and isinstance(value, list):
-            data_root = path.parent / ".datasets" / "fashion"
-            if not data_root.is_dir():
-                data_root = path.parent
-            sources = {}
-            for source in _read_rows(data_root):
-                normalized = normalize_reel_url(source.get("url"))
-                if normalized:
-                    sources[normalized["shortcode"]] = source
-            for item in value:
-                if not isinstance(item, dict):
-                    continue
-                source = sources.get(str(item.get("reel_id") or ""))
-                if source is not None:
-                    for field in ("korean", "korean_source", "account_country"):
-                        item[field] = source.get(field)
-                updated = apply_korean_overrides([item], data_root)[0]
-                item.update(updated)
-                item["korean"] = record_is_korean(item)
-                if isinstance(item.get("analysis"), dict):
-                    item["analysis"]["korean"] = item["korean"]
+        if is_analysis and value is None:
+            loaded = _load_json(path, [])
+            value = loaded if isinstance(loaded, list) else []
+        if is_analysis and isinstance(value, list):
+            resolved_root = _resolve_analysis_data_root(path, data_root)
+            value = _enrich_analysis_items(value, resolved_root)
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
         os.close(descriptor)
         temporary = Path(temporary_name)
         try:
             temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            os.replace(temporary, path)
+            replace_file_with_retry(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
     finally:
         if lock is not None:
             lock.release()
+
+
+def upsert_reel_analysis_record(path: Path, record: dict[str, Any], *, data_root: Path | None = None) -> list[Any]:
+    from .process_lock import AtomicProcessLock
+    from .reel_store import replace_file_with_retry
+
+    lock = AtomicProcessLock(path.with_suffix(".classification.lock"), wait_seconds=30)
+    if not lock.acquire():
+        raise RuntimeError("Analysis storage is busy")
+    try:
+        existing = _load_json(path, [])
+        items: list[Any] = existing if isinstance(existing, list) else []
+        target_url = str(record.get("reel_url") or "")
+        items = [item for item in items if not isinstance(item, dict) or item.get("reel_url") != target_url]
+        items.append(record)
+        resolved_root = _resolve_analysis_data_root(path, data_root)
+        items = _enrich_analysis_items(items, resolved_root)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+        os.close(descriptor)
+        temporary = Path(temporary_name)
+        try:
+            temporary.write_text(json.dumps(items, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            replace_file_with_retry(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return items
+    finally:
+        lock.release()
 
 
 def _analyzer_python(repo_root: Path) -> str:
@@ -320,7 +382,7 @@ async def analyze_qualifying_fashion_reels(
                     }
                 state.update({"threshold_percent": REACTION_RATE_THRESHOLD * 100, "records": records})
                 if ok:
-                    _write_json_atomic(output_path, analyses)
+                    analyses = upsert_reel_analysis_record(output_path, record, data_root=root)
                 # Persist output before marking this URL succeeded.
                 _write_json_atomic(state_path, state)
         finally:

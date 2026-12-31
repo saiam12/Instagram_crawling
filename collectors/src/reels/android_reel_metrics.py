@@ -26,7 +26,7 @@ import warnings
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
-from functools import cache
+from functools import cache, lru_cache
 from pathlib import Path
 from typing import Callable, Protocol, Sequence
 from xml.etree import ElementTree
@@ -35,6 +35,7 @@ from urllib.parse import urlparse
 from . import collection_pause
 from .android_metric_queue import ANDROID_PROFILE_VIEW_FALLBACK_ENABLED
 from .collection_diagnostics import CollectorDiagnostics
+from .process_lock import AtomicProcessLock
 
 
 INSTAGRAM_PACKAGE = "com.instagram.android"
@@ -195,7 +196,10 @@ def _hashtag_preview_matches(preview: object, expected_hashtags: object) -> bool
 
 
 def _reel_caption_nodes(xml: str) -> list[ElementTree.Element]:
-    component = ElementTree.fromstring(xml).find(
+    root = _parse_xml_root(xml)
+    if root is None:
+        return []
+    component = root.find(
         './/*[@resource-id="com.instagram.android:id/clips_caption_component"]'
     )
     return [node for node in component.iter()
@@ -350,6 +354,120 @@ def _set_windows_clipboard_text(value: str) -> None:
 
 def _command_error(result: subprocess.CompletedProcess[str]) -> str:
     return str(result.stderr or result.stdout or "ADB command failed.").strip()
+
+
+_EMULATOR_SERIAL_PATTERN = re.compile(r"^emulator-\d+$")
+_AVD_NAME_PATTERN = re.compile(r"^[A-Za-z0-9_.-]+$")
+_EMULATOR_RESTART_COOLDOWN_SECONDS = 60.0
+_EMULATOR_BOOT_TIMEOUT_SECONDS = 180.0
+_EMULATOR_MAX_HOST_MEMORY_BYTES = int(8.5 * 1024 ** 3)
+_EMULATOR_DISPLAY_PREP_COMMAND = (
+    "svc power stayon true >/dev/null 2>&1; "
+    "wm dismiss-keyguard >/dev/null 2>&1; "
+    "input keyevent 224 >/dev/null 2>&1; "
+    "settings put system screen_off_timeout 2147483647 >/dev/null 2>&1; "
+    "settings put global window_animation_scale 0 >/dev/null 2>&1; "
+    "settings put global transition_animation_scale 0 >/dev/null 2>&1; "
+    "settings put global animator_duration_scale 0 >/dev/null 2>&1 || true"
+)
+
+
+def _find_emulator_executable(adb_path: Path) -> Path | None:
+    executable = "emulator.exe" if os.name == "nt" else "emulator"
+    sdk_roots: list[Path] = []
+    if adb_path:
+        sdk_roots.append(adb_path.parent.parent)
+    for name in ("ANDROID_HOME", "ANDROID_SDK_ROOT"):
+        configured = os.environ.get(name, "").strip()
+        if configured:
+            sdk_roots.append(Path(os.path.expandvars(configured.strip('"'))).expanduser())
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        sdk_roots.append(Path(local_app_data) / "Android" / "Sdk")
+    for root in sdk_roots:
+        candidate = root / "emulator" / executable
+        if candidate.is_file():
+            return candidate
+    located = shutil.which(executable)
+    return Path(located) if located else None
+
+
+def _resolve_emulator_avd_fallback(emulator_path: Path) -> str:
+    launch_dir = Path(__file__).resolve().parents[2] / "runtime" / "diagnostics" / "emulator-launches"
+    if launch_dir.is_dir():
+        for meta_path in sorted(launch_dir.glob("*.json"), key=lambda item: item.stat().st_mtime, reverse=True):
+            if meta_path.name.endswith(".lock.json"):
+                continue
+            try:
+                payload = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                args = [str(item) for item in (payload.get("arguments") or ())]
+                if "-avd" in args:
+                    idx = args.index("-avd")
+                    if idx + 1 < len(args) and _AVD_NAME_PATTERN.fullmatch(args[idx + 1]):
+                        return args[idx + 1]
+            except (OSError, ValueError):
+                continue
+    try:
+        listed = subprocess.run(
+            [str(emulator_path), "-list-avds"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if listed.returncode == 0:
+            avds = [line.strip() for line in listed.stdout.splitlines() if _AVD_NAME_PATTERN.fullmatch(line.strip())]
+            if len(avds) == 1:
+                return avds[0]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+def _emulator_is_online_in_adb(adb_path: Path, serial: str) -> bool:
+    try:
+        result = subprocess.run(
+            [str(adb_path), "devices"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            check=False, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    return any(
+        len(columns := line.split()) >= 2 and columns[0] == serial and columns[1] == "device"
+        for line in result.stdout.splitlines()
+    )
+
+
+def _wait_for_emulator_ready(adb_path: Path, serial: str, *, timeout_seconds: float) -> str:
+    deadline = time.monotonic() + max(1.0, timeout_seconds)
+    last_error = "Android emulator did not come online."
+    while time.monotonic() < deadline:
+        remaining = max(0.5, min(5.0, deadline - time.monotonic()))
+        try:
+            boot = subprocess.run(
+                [str(adb_path), "-s", serial, "shell", "getprop", "sys.boot_completed"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                check=False, timeout=remaining, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if boot.returncode == 0 and boot.stdout.strip() == "1":
+                pkg = subprocess.run(
+                    [str(adb_path), "-s", serial, "shell", "pm", "path", INSTAGRAM_PACKAGE],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    check=False, timeout=max(0.5, min(5.0, deadline - time.monotonic())),
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if pkg.returncode == 0 and pkg.stdout.strip():
+                    return ""
+                last_error = _command_error(pkg) if pkg.returncode else "Instagram package is not ready yet."
+            else:
+                last_error = _command_error(boot) if boot.returncode else "Android emulator has not finished booting."
+        except (OSError, subprocess.SubprocessError) as error:
+            last_error = str(error)
+        sleep_window = min(2.0, max(0.0, deadline - time.monotonic()))
+        if sleep_window > 0:
+            time.sleep(sleep_window)
+    return f"Android emulator recovery timed out after {timeout_seconds:g}s: {last_error}"
 
 
 class AdbAndroidUiDriver:
@@ -532,11 +650,10 @@ class AdbAndroidUiDriver:
                 diagnostic = output[:xml_start] if xml_start >= 0 else output
                 xml = output[xml_start:].strip() if xml_start >= 0 else output
                 detail = (stderr or diagnostic).strip()[:500]
-                try:
-                    root = ElementTree.fromstring(xml)
-                except ElementTree.ParseError as error:
-                    raise AndroidMetricsError(f"UIAutomator returned an empty or unreadable screen. output_bytes={len(xml.encode('utf-8'))}; {detail or str(error)}") from error
-                if root.tag != "hierarchy" or root.find(".//node") is None:
+                root = _parse_xml_root(xml)
+                if root is None:
+                    raise AndroidMetricsError(f"UIAutomator returned an empty or unreadable screen. output_bytes={len(xml.encode('utf-8'))}; {detail}")
+                if root.tag != "hierarchy" or not _parse_ui_xml_cached(xml):
                     raise AndroidMetricsError(f"UIAutomator returned an empty or unreadable screen. root={root.tag}; {detail}")
                 return xml
             except AndroidMetricsError as error:
@@ -569,7 +686,7 @@ class AdbAndroidUiDriver:
                 image.write_bytes(png)
                 output = subprocess.run(
                     ["powershell.exe", "-NoProfile", "-NonInteractive", "-File", str(script), str(image)],
-                    capture_output=True, check=True, timeout=8, encoding="utf-8-sig",
+                    capture_output=True, check=True, timeout=8, encoding="utf-8-sig", errors="replace",
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 ).stdout
             return json.loads(output)
@@ -605,6 +722,28 @@ class AdbAndroidUiDriver:
             r"com\.instagram\.android\s*\}", result.stdout, re.M | re.I,
         )
         return match[1] if match else ""
+
+    def focused_instagram_crash(self) -> str:
+        result = self._run("shell", "dumpsys", "window", timeout_seconds=5)
+        match = re.search(
+            r"^\s*mCurrentFocus=Window\{(\S+) [^\r\n]*?Application Error:\s*"
+            r"com\.instagram\.android\s*\}", result.stdout, re.M | re.I,
+        )
+        return match[1] if match else ""
+
+    def trim_temporary_caches(self) -> bool:
+        """Remove stale UI dumps and external media caches without touching login state."""
+        command = (
+            "rm -rf /sdcard/view_window_*.xml "
+            "/sdcard/Android/data/com.instagram.android/cache/* "
+            "/sdcard/Android/data/com.instagram.android/files/VideoCache/* 2>/dev/null; "
+            "cmd package trim-caches 2G >/dev/null 2>&1 || true"
+        )
+        try:
+            self._run("shell", "sh", "-c", command, timeout_seconds=10)
+            return True
+        except AndroidMetricsError:
+            return False
 
     def restart_unresponsive_instagram(self) -> None:
         self._run("shell", "am", "force-stop", INSTAGRAM_PACKAGE, timeout_seconds=5)
@@ -666,7 +805,22 @@ class AdbAndroidUiDriver:
         self._run("shell", "input", "tap", str((left + right) // 2), str((top + bottom) // 2))
         return True
 
+    def foreground_window(self) -> str:
+        try:
+            result = self._run("shell", "dumpsys", "window", timeout_seconds=5)
+        except AndroidMetricsError:
+            return ""
+        match = re.search(r"^\s*mCurrentFocus=Window\{([^\r\n]+)\}", result.stdout, re.M)
+        return match[1].strip() if match else ""
+
     def tap_screen_center(self) -> None:
+        focus = self.foreground_window()
+        if focus and (
+            f"{INSTAGRAM_PACKAGE}/" not in focus
+            or "application error:" in focus.casefold()
+            or "application not responding:" in focus.casefold()
+        ):
+            return
         width, height = self._screen_size()
         self._run("shell", "input", "tap", str(width // 2), str(height // 2))
 
@@ -790,12 +944,20 @@ class AdbAndroidUiDriver:
         time.sleep(_ANDROID_TAG_SEARCH_INITIAL_WAIT_SECONDS)
 
 
-def parse_ui_xml(xml: str) -> list[UiNode]:
+@lru_cache(maxsize=32)
+def _parse_xml_root(xml: str) -> ElementTree.Element | None:
     try:
-        root = ElementTree.fromstring(xml)
+        return ElementTree.fromstring(xml)
     except ElementTree.ParseError:
-        return []
-    return [
+        return None
+
+
+@lru_cache(maxsize=32)
+def _parse_ui_xml_cached(xml: str) -> tuple[UiNode, ...]:
+    root = _parse_xml_root(xml)
+    if root is None:
+        return ()
+    return tuple(
         UiNode(
             text=element.attrib.get("text", "").strip(),
             content_desc=element.attrib.get("content-desc", "").strip(),
@@ -805,7 +967,11 @@ def parse_ui_xml(xml: str) -> list[UiNode]:
             selected=element.attrib.get("selected") == "true",
         )
         for element in root.iter("node")
-    ]
+    )
+
+
+def parse_ui_xml(xml: str) -> list[UiNode]:
+    return list(_parse_ui_xml_cached(xml))
 
 
 def _is_search_trigger(node: UiNode) -> bool:
@@ -878,9 +1044,8 @@ def _largest_tags_tab(nodes: Sequence[UiNode]) -> UiNode | None:
 
 def _clickable_tags_tab_bounds(xml: str) -> str:
     """Return the clickable tab container that contains the Tags label."""
-    try:
-        root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError:
+    root = _parse_xml_root(xml)
+    if root is None:
         return ""
     candidates: list[str] = []
     for element in root.iter("node"):
@@ -1137,9 +1302,8 @@ def _reel_authors(xml: str) -> list[str]:
     ]
     if len(authors) != 1:
         return authors
-    try:
-        root = ElementTree.fromstring(xml)
-    except ElementTree.ParseError:
+    root = _parse_xml_root(xml)
+    if root is None:
         return authors
     candidate_elements = [
         *(
@@ -1247,6 +1411,16 @@ class AndroidReelMetricsEnricher:
         self._driver_is_external = driver is not None
         self.diagnostics = diagnostics
         self._reel_paused_for_collection = False
+        self._last_caption_modified = False
+        env_serial = os.environ.get("INSTAGRAM_ANDROID_DEVICE_ID", "").strip()
+        self._last_emulator_serial: str | None = (
+            self._device_id if self._device_id and _EMULATOR_SERIAL_PATTERN.fullmatch(self._device_id)
+            else (env_serial if _EMULATOR_SERIAL_PATTERN.fullmatch(env_serial) else None)
+        )
+        env_avd = os.environ.get("INSTAGRAM_ANDROID_AVD", "").strip()
+        self._last_emulator_avd: str | None = env_avd if _AVD_NAME_PATTERN.fullmatch(env_avd) else None
+        self._last_emulator_restart_at = float("-inf")
+        self._display_prepared_serial: str | None = None
 
     @property
     def driver(self) -> AndroidUiDriver:
@@ -1258,6 +1432,46 @@ class AndroidReelMetricsEnricher:
                 diagnostics=self.diagnostics,
             )
         return self._driver
+
+    def _prepare_emulator_display(self) -> None:
+        if self._driver_is_external or self._driver is None:
+            return
+        serial = str(getattr(self._driver, "device_id", "") or "").strip()
+        if not _EMULATOR_SERIAL_PATTERN.fullmatch(serial) or self._display_prepared_serial == serial:
+            return
+        try:
+            subprocess.run(
+                [str(self._adb_path), "-s", serial, "shell", "sh", "-c", _EMULATOR_DISPLAY_PREP_COMMAND],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                check=False, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            self._display_prepared_serial = serial
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def _remember_emulator_identity(self) -> None:
+        if self._driver_is_external or self._driver is None:
+            return
+        serial = str(getattr(self._driver, "device_id", "") or "").strip()
+        if not _EMULATOR_SERIAL_PATTERN.fullmatch(serial):
+            return
+        self._last_emulator_serial = serial
+        if self._last_emulator_avd:
+            return
+        try:
+            probe = subprocess.run(
+                [str(self._adb_path), "-s", serial, "emu", "avd", "name"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                check=False, timeout=5, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if probe.returncode == 0:
+                for line in probe.stdout.splitlines():
+                    candidate = line.strip()
+                    if candidate and candidate != "OK" and _AVD_NAME_PATTERN.fullmatch(candidate):
+                        self._last_emulator_avd = candidate
+                        break
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def _ready(self) -> str:
         # Future-dated queue jobs previously caused two ADB probes every 0.5s.
@@ -1271,6 +1485,8 @@ class AndroidReelMetricsEnricher:
         except AndroidMetricsError as error:
             self._last_ready_check = float("-inf")
             return str(error)
+        self._remember_emulator_identity()
+        self._prepare_emulator_display()
         self._last_ready_check = time.monotonic()
         return ""
 
@@ -1297,6 +1513,138 @@ class AndroidReelMetricsEnricher:
     def close(self) -> None:
         if not self._driver_is_external:
             self.reset_connection()
+
+    def trim_temporary_caches(self) -> bool:
+        if self._driver is None:
+            return False
+        trim = getattr(self._driver, "trim_temporary_caches", None)
+        return bool(callable(trim) and trim())
+
+    def recover_emulator(
+        self,
+        *,
+        force_restart: bool = False,
+        boot_timeout_seconds: float = _EMULATOR_BOOT_TIMEOUT_SECONDS,
+    ) -> str:
+        """Cold-boot a crashed or frozen Android emulator in headless background mode."""
+        if self._driver_is_external:
+            recover = getattr(self._driver, "recover_emulator", None)
+            if callable(recover):
+                return str(recover(force_restart=force_restart) or "")
+            return "External driver does not manage a host emulator."
+        if os.name != "nt":
+            return "Automatic emulator restart is only supported on Windows."
+        configured_device = (self._device_id or os.environ.get("INSTAGRAM_ANDROID_DEVICE_ID", "").strip())
+        if configured_device and not _EMULATOR_SERIAL_PATTERN.fullmatch(configured_device):
+            return "Automatic emulator restart applies only to Android emulator serials."
+        serial = self._last_emulator_serial or configured_device or "emulator-5554"
+        emulator_path = _find_emulator_executable(self._adb_path)
+        if emulator_path is None:
+            return "Android Emulator executable was not found."
+        restart_script = Path(__file__).resolve().parents[2] / "scripts" / "android" / "restart-android.ps1"
+        if not restart_script.is_file():
+            return f"Android restart helper was not found: {restart_script}"
+        env_avd = os.environ.get("INSTAGRAM_ANDROID_AVD", "").strip()
+        avd_name = (
+            self._last_emulator_avd
+            or (env_avd if _AVD_NAME_PATTERN.fullmatch(env_avd) else "")
+            or _resolve_emulator_avd_fallback(emulator_path)
+        )
+        self.reset_connection()
+        lock_dir = Path(__file__).resolve().parents[2] / "runtime" / "diagnostics" / "emulator-launches"
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock = AtomicProcessLock(
+            lock_dir / "emulator-recovery.lock.json",
+            stale_after_seconds=max(240.0, float(boot_timeout_seconds) + 60.0),
+        )
+        if not lock.acquire():
+            wait_error = _wait_for_emulator_ready(self._adb_path, serial, timeout_seconds=boot_timeout_seconds)
+            if not wait_error:
+                self._device_id = serial
+                self._last_emulator_serial = serial
+                self.reset_connection()
+            return wait_error
+        try:
+            if not force_restart and _emulator_is_online_in_adb(self._adb_path, serial):
+                boot_error = _wait_for_emulator_ready(
+                    self._adb_path,
+                    serial,
+                    timeout_seconds=min(60.0, float(boot_timeout_seconds)),
+                )
+                if not boot_error:
+                    self._device_id = serial
+                    self._last_emulator_serial = serial
+                    self.reset_connection()
+                    return ""
+            if time.monotonic() - self._last_emulator_restart_at < _EMULATOR_RESTART_COOLDOWN_SECONDS:
+                return "Emulator restart cooldown is active."
+            command = [
+                "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+                "-File", str(restart_script),
+                "-DeviceId", serial,
+                "-EmulatorPath", str(emulator_path),
+            ]
+            if avd_name:
+                command.extend(["-Avd", avd_name])
+            self._last_emulator_restart_at = time.monotonic()
+            try:
+                completed = subprocess.run(
+                    command,
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    check=False, timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                return f"Host emulator restart failed: {error}"
+            if completed.returncode != 0:
+                return _command_error(completed)
+            boot_error = _wait_for_emulator_ready(self._adb_path, serial, timeout_seconds=boot_timeout_seconds)
+            if boot_error:
+                return boot_error
+            self._device_id = serial
+            self._last_emulator_serial = serial
+            self._display_prepared_serial = None
+            if avd_name:
+                self._last_emulator_avd = avd_name
+            self.reset_connection()
+            if self.diagnostics is not None:
+                self.diagnostics.emit("EMULATOR_RESTARTED", device_id=serial, avd=avd_name)
+            return ""
+        finally:
+            lock.release()
+
+    def proactive_restart_if_memory_high(
+        self,
+        *,
+        max_host_memory_bytes: int = _EMULATOR_MAX_HOST_MEMORY_BYTES,
+    ) -> bool:
+        """Restart the emulator while the queue is idle if QEMU leaked excessive host RAM."""
+        if self._driver_is_external or os.name != "nt":
+            return False
+        serial = self._last_emulator_serial or self._device_id or os.environ.get("INSTAGRAM_ANDROID_DEVICE_ID", "").strip()
+        port_match = re.fullmatch(r"emulator-(\d+)", serial)
+        if not port_match:
+            return False
+        port = int(port_match[1])
+        ps_query = (
+            f"$o = @(Get-NetTCPConnection -State Listen -LocalPort {port} -ErrorAction SilentlyContinue | "
+            "Select-Object -ExpandProperty OwningProcess -Unique); "
+            "if ($o.Count -eq 1) { "
+            "$p = Get-Process -Id $o[0] -ErrorAction SilentlyContinue; "
+            "if ($p -and $p.ProcessName -like 'qemu-system-*') { [math]::Max($p.PrivateMemorySize64, $p.WorkingSet64) } "
+            "}"
+        )
+        try:
+            probe = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", ps_query],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                check=False, timeout=8, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            observed_bytes = int((probe.stdout or "").strip() or "0")
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return False
+        if observed_bytes < max_host_memory_bytes:
+            return False
+        return self.recover_emulator(force_restart=True) == ""
 
     def _wait_for_surface(
         self,
@@ -1348,6 +1696,8 @@ class AndroidReelMetricsEnricher:
                     raise
                 continue
             self._recover_instagram_anr(xml)
+            if self._dismiss_blocking_overlays(xml):
+                continue
             rate_limit_signal = detect_android_rate_limit_signal(xml)
             if rate_limit_signal and self.diagnostics is not None:
                 self.diagnostics.rate_limit_suspected(rate_limit_signal)
@@ -1362,18 +1712,36 @@ class AndroidReelMetricsEnricher:
         return xml
 
     def _recover_instagram_anr(self, xml: str | None = None) -> None:
+        restart = getattr(self.driver, "restart_unresponsive_instagram", None)
+        if not callable(restart):
+            return
+        nodes = parse_ui_xml(xml) if xml is not None else []
+        crash_in_xml = any(re.fullmatch(
+            r"Instagram\s*(?:keeps\s+stopping|has\s+stopped|(?:이(?:\(가\))?|가)?\s*계속\s*중단됩니다\.?|앱이\s*중지되었습니다\.?)",
+            node.visible_text.strip(), re.I,
+        ) for node in nodes)
+        focused_crash = getattr(self.driver, "focused_instagram_crash", None)
+        if (xml is None or crash_in_xml) and callable(focused_crash):
+            try:
+                crash_window = focused_crash()
+            except AndroidMetricsError:
+                crash_window = ""
+            if isinstance(crash_window, str) and crash_window:
+                restart()
+                if self.diagnostics is not None:
+                    self.diagnostics.emit("INSTAGRAM_CRASH_RELAUNCHED")
+                raise InstagramAnrRecovered("Instagram was relaunched after an app-error dialog.")
         if xml is not None and not any(re.fullmatch(
             r"Instagram\s*(?:isn['’]t responding|is not responding|이\s*응답하지 않습니다\.?)",
             node.visible_text.strip(), re.I,
-        ) for node in parse_ui_xml(xml)):
+        ) for node in nodes):
             return
         focused_anr = getattr(self.driver, "focused_instagram_anr", None)
-        restart = getattr(self.driver, "restart_unresponsive_instagram", None)
-        if not callable(focused_anr) or not callable(restart):
+        if not callable(focused_anr):
             return
         try:
             window = focused_anr()
-            if not window:
+            if not isinstance(window, str) or not window:
                 return
             deadline = time.monotonic() + 60
             while (remaining := deadline - time.monotonic()) > 0:
@@ -1388,6 +1756,73 @@ class AndroidReelMetricsEnricher:
             self.diagnostics.emit("INSTAGRAM_ANR_RELAUNCHED")
         raise InstagramAnrRecovered("Instagram was relaunched after an app-not-responding dialog.")
 
+    def _dismiss_blocking_overlays(self, xml: str) -> bool:
+        """Dismiss system crash/ANR dialogs, permission prompts, Settings escapes, and IG notification modals."""
+        if not xml or _is_reel_detail_surface(xml):
+            return False
+        nodes = parse_ui_xml(xml)
+        if not nodes:
+            return False
+        # 1. Non-Instagram system ANR/crash dialogs (e.g. System UI / Google Play services)
+        wait_btn = next((n for n in nodes if n.resource_id == "android:id/aerr_wait" and n.bounds), None)
+        if wait_btn is not None and self.driver.tap_bounds(wait_btn.bounds):
+            return True
+        close_btn = next((n for n in nodes if n.resource_id == "android:id/aerr_close" and n.bounds), None)
+        if close_btn is not None and self.driver.tap_bounds(close_btn.bounds):
+            return True
+        # 2. Android runtime permission dialogs (keep notifications denied so banners never cover Reels)
+        deny_btn = next(
+            (
+                n for n in nodes
+                if n.bounds and n.resource_id.endswith((
+                    ":id/permission_deny_button",
+                    ":id/permission_deny_and_dont_ask_again_button",
+                ))
+            ),
+            None,
+        )
+        if deny_btn is not None and self.driver.tap_bounds(deny_btn.bounds):
+            return True
+        # 3. Android "Open with" link resolver
+        resolver_btn = next(
+            (n for n in nodes if n.bounds and n.resource_id in {"android:id/button_always", "android:id/button_once"}),
+            None,
+        )
+        if resolver_btn is not None:
+            ig_choice = next((n for n in nodes if n.bounds and n.visible_text.strip().casefold() == "instagram"), None)
+            if ig_choice is not None and not ig_choice.selected:
+                self.driver.tap_bounds(ig_choice.bounds)
+                time.sleep(min(0.3, self._delay))
+            if self.driver.tap_bounds(resolver_btn.bounds):
+                return True
+        # 4. Escaped into Android Settings (e.g. App info screen)
+        if 'package="com.android.settings"' in xml or any(n.resource_id.startswith("com.android.settings:") for n in nodes):
+            self.driver.press_back()
+            return True
+        # 5. Instagram blocking notification / save-login modal prompt
+        has_modal_header = any(
+            re.search(
+                r"(?:turn\s+on\s+notifications|save\s+your\s+login\s+info|알림을?\s*켜|알림\s*설정|로그인\s*정보를?\s*저장)",
+                n.visible_text,
+                re.I,
+            )
+            for n in nodes
+        )
+        if has_modal_header:
+            not_now_btn = next(
+                (
+                    n for n in nodes
+                    if n.bounds and (
+                        n.resource_id.endswith(":id/negative_button")
+                        or n.visible_text.strip().casefold() in {"not now", "나중에", "나중에 하기"}
+                    )
+                ),
+                None,
+            )
+            if not_now_btn is not None and self.driver.tap_bounds(not_now_btn.bounds):
+                return True
+        return False
+
     def prepare_reel_retry(self) -> None:
         """Leave the stuck Reel so reopening the same deep link redraws it."""
         self.driver.press_back()
@@ -1398,6 +1833,9 @@ class AndroidReelMetricsEnricher:
 
     def recover_app(self, reel_url: str, timeout_seconds: float = 15.0) -> str:
         """Restart Instagram and require a Reel author and metric controls."""
+        has_previous_timeout = hasattr(self.driver, "_ui_dump_timeout_seconds")
+        previous_timeout = getattr(self.driver, "_ui_dump_timeout_seconds", _ADB_UI_DUMP_TIMEOUT_SECONDS)
+        recovered = False
         try:
             self.driver.restart_instagram(reel_url)
             self.driver._ui_dump_timeout_seconds = timeout_seconds
@@ -1411,10 +1849,14 @@ class AndroidReelMetricsEnricher:
             xml = self._wait_for_surface(_is_reel_ready_for_metrics, timeout_seconds=timeout_seconds, target="recovery_reel")
             self._reel_paused_for_collection = _is_reel_paused(xml)
             if _is_reel_ready_for_metrics(xml):
+                recovered = True
                 return ""
             return "Instagram recovery did not render a Reel author and metric controls."
         except (AndroidMetricsError, OSError) as error:
             return str(error)
+        finally:
+            if not recovered and has_previous_timeout:
+                self.driver._ui_dump_timeout_seconds = previous_timeout
 
     def recover_ui(self, reel_url: str) -> str:
         """Probe connection and UI separately; restart the app only if needed."""
@@ -1497,6 +1939,7 @@ class AndroidReelMetricsEnricher:
         self, reel_xml: str, author: str, expected_username: str, expected_caption: str,
         *, expected_hashtags: str | None = None,
     ) -> str | None:
+        self._last_caption_modified = False
         hashtag_only = not reel_caption_key(expected_caption) and expected_hashtags is not None
         if not expected_username.strip():
             failure = "EXPECTED_USERNAME_MISSING"
@@ -1553,6 +1996,7 @@ class AndroidReelMetricsEnricher:
         return None
 
     def enrich(self, reel_url: str, *, recollection: bool = False, expected_username: str = "", expected_like_count: object = None, expected_caption: str = "", expected_hashtags: str | None = None) -> AndroidMetricResult:
+        self._last_caption_modified = False
         target = normalize_search_grid_reel_url(reel_url)
         if target is None:
             return AndroidMetricResult(status="unavailable", error="Invalid Reel identity")
@@ -2182,14 +2626,10 @@ def write_hashtag_post_counts(
         }
         for snapshot in snapshots
     ]
-    with csv_path.open("w", encoding="utf-8-sig", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=fields)
-        writer.writeheader()
-        writer.writerows(exported_rows)
-    json_path.write_text(
-        json.dumps(exported_rows, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    from .reel_store import write_csv_records, write_json_atomic
+
+    write_csv_records(csv_path, exported_rows, fields)
+    write_json_atomic(json_path, exported_rows)
     from src.exporters.instagram_collector import sync_combined_xlsx, write_xlsx_workbook
 
     xlsx_path = destination / "hashtags.xlsx"

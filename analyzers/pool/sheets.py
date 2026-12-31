@@ -2,7 +2,10 @@
 
 import json
 import os
+import random
 import re
+import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -21,6 +24,32 @@ class SheetsPoolError(RuntimeError):
 _PENDING_LOCK = threading.Lock()
 ENV_PATH = Path(__file__).resolve().parents[1] / ".env"
 HEARTBEAT_INTERVAL_SEC = 60
+_TERMINAL_PENDING_ERRORS = (
+    "요청 ID 또는 예약 소유자를 확인하세요",
+    "선택된 예약만 종료할 수 있습니다",
+    "처리 상태가 올바르지 않습니다",
+    "예약 소유자가 다릅니다",
+    "토큰 수가 올바르지 않습니다",
+)
+
+
+def _atomic_write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    os.close(fd)
+    temporary = Path(tmp_name)
+    try:
+        temporary.write_bytes(data)
+        for attempt in range(1, 7):
+            try:
+                os.replace(temporary, path)
+                return
+            except PermissionError:
+                if attempt >= 6:
+                    raise
+                time.sleep(0.05 * attempt)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def _write_env_mappings(mappings, path):
@@ -36,9 +65,7 @@ def _write_env_mappings(mappings, path):
         else:
             separator = "" if not content or content.endswith(("\n", "\r")) else newline
             content += separator + value + newline
-    temporary = path.with_name(path.name + ".tmp")
-    temporary.write_bytes(content.encode("utf-8"))
-    os.replace(temporary, path)
+    _atomic_write_bytes(path, content.encode("utf-8"))
 
 
 def _write_keys_to_env(keys, path=ENV_PATH):
@@ -93,6 +120,7 @@ class SheetsKeyPool(GeminiKeyPool):
         self._outcome = {}
         self._heartbeat_stop = None
         self._heartbeat_thread = None
+        self._heartbeat_lock = threading.Lock()
         self.pending_dir = Path(__file__).resolve().parents[1] / ".pool_pending"
 
     def _post(self, action, **payload):
@@ -110,17 +138,49 @@ class SheetsKeyPool(GeminiKeyPool):
                 time.sleep(attempt + 1)
                 continue
             if not isinstance(result, dict) or not result.get("ok"):
-                raise SheetsPoolError("공용 시트 오류: " + str(result.get("error", "응답 형식 오류") if isinstance(result, dict) else "응답 형식 오류"))
+                err_msg = str(result.get("error", "응답 형식 오류") if isinstance(result, dict) else "응답 형식 오류")
+                lower_err = err_msg.lower()
+                if attempt < 2 and ("lock timeout" in lower_err or "waitlock" in lower_err or "too many simultaneous invocations" in lower_err):
+                    time.sleep((attempt + 1) + random.uniform(0.1, 0.5))
+                    continue
+                raise SheetsPoolError("공용 시트 오류: " + err_msg)
             return result
+
+    def _quarantine_pending_file(self, path: Path) -> None:
+        quarantine_dir = self.pending_dir / "quarantine"
+        quarantine_dir.mkdir(parents=True, exist_ok=True)
+        target = quarantine_dir / path.name
+        try:
+            os.replace(path, target)
+        except OSError:
+            shutil.move(str(path), str(target))
 
     def _retry_pending(self):
         with _PENDING_LOCK:
+            if not self.pending_dir.exists():
+                return
             for path in sorted(self.pending_dir.glob("*.json")):
-                record = json.loads(path.read_text(encoding="utf-8"))
-                if record["endpoint"] != self.url or record["user"] != self.user:
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                    if not isinstance(record, dict) or not isinstance(record.get("payload"), dict):
+                        raise ValueError("Invalid pending record structure")
+                    endpoint = record["endpoint"]
+                    user = record["user"]
+                except (OSError, ValueError, KeyError, TypeError) as exc:
+                    print(f"  - 손상된 보류 기록 격리: {path.name} ({exc})")
+                    self._quarantine_pending_file(path)
                     continue
-                self._post("finish", **record["payload"])
-                path.unlink()
+                if endpoint != self.url or user != self.user:
+                    continue
+                try:
+                    self._post("finish", **record["payload"])
+                    path.unlink(missing_ok=True)
+                except SheetsPoolError as exc:
+                    if any(marker in str(exc) for marker in _TERMINAL_PENDING_ERRORS):
+                        print(f"  - 만료/거절된 보류 기록 격리: {path.name} ({exc})")
+                        self._quarantine_pending_file(path)
+                        continue
+                    raise
 
     def acquire_blocking(self, max_wait_sec=90, poll_interval=5):
         if self._active:
@@ -151,7 +211,7 @@ class SheetsKeyPool(GeminiKeyPool):
     def mark_exhausted(self, combo):
         self._outcome.update(limit="일일")
 
-    def mark_cooldown(self, combo, seconds=60):
+    def mark_cooldown(self, combo, seconds=300):
         self._outcome.update(limit="일시", retry_seconds=max(1, seconds))
 
     def _start_heartbeat(self):
@@ -160,18 +220,22 @@ class SheetsKeyPool(GeminiKeyPool):
 
         def send():
             while not stop.wait(HEARTBEAT_INTERVAL_SEC):
-                try:
-                    self._post("heartbeat", request_id=request_id)
-                except SheetsPoolError:
-                    pass
+                with self._heartbeat_lock:
+                    if stop.is_set():
+                        return
+                    try:
+                        self._post("heartbeat", request_id=request_id)
+                    except SheetsPoolError:
+                        pass
 
         self._heartbeat_stop = stop
         self._heartbeat_thread = threading.Thread(target=send, name="gemini-pool-heartbeat", daemon=True)
         self._heartbeat_thread.start()
 
     def _stop_heartbeat(self):
-        if self._heartbeat_stop is not None:
-            self._heartbeat_stop.set()
+        stop = self._heartbeat_stop
+        if stop is not None:
+            stop.set()
         self._heartbeat_stop = None
         self._heartbeat_thread = None
 
@@ -179,33 +243,37 @@ class SheetsKeyPool(GeminiKeyPool):
         if self._active is None:
             return
         self._stop_heartbeat()
-        usage = getattr(response, "usage_metadata", None)
-        def count(name):
-            value = getattr(usage, name, None)
-            return value if type(value) is int and value >= 0 else None
-        payload = {
-            "request_id": self._active,
-            "status": "성공" if response is not None and error is None else
-                      ("실패" if response is not None or getattr(error, "code", None) else "결과 미확인"),
-            "error_code": getattr(error, "code", None),
-            "input_tokens": count("prompt_token_count"),
-            "output_tokens": count("candidates_token_count"),
-            "total_tokens": count("total_token_count"),
-            **self._outcome,
-        }
-        self.pending_dir.mkdir(exist_ok=True)
-        path = self.pending_dir / (self._active.replace(":", "_") + ".json")
-        # API 응답 본문/영상/키/인증 토큰은 저장하거나 시트로 전송하지 않는다.
-        with _PENDING_LOCK:
-            path.write_text(json.dumps({"endpoint": self.url, "user": self.user, "payload": payload}), encoding="utf-8")
-        try:
-            self._post("finish", **payload)
+        with self._heartbeat_lock:
+            usage = getattr(response, "usage_metadata", None)
+            def count(name):
+                value = getattr(usage, name, None)
+                return value if type(value) is int and value >= 0 else None
+            payload = {
+                "request_id": self._active,
+                "status": "성공" if response is not None and error is None else
+                          ("실패" if response is not None or getattr(error, "code", None) else "결과 미확인"),
+                "error_code": getattr(error, "code", None),
+                "input_tokens": count("prompt_token_count"),
+                "output_tokens": count("candidates_token_count"),
+                "total_tokens": count("total_token_count"),
+                **self._outcome,
+            }
+            self.pending_dir.mkdir(parents=True, exist_ok=True)
+            path = self.pending_dir / (self._active.replace(":", "_") + ".json")
+            # API 응답 본문/영상/키/인증 토큰은 저장하거나 시트로 전송하지 않는다.
             with _PENDING_LOCK:
-                path.unlink(missing_ok=True)
-        except SheetsPoolError:
-            print("  - 결과 기록 전송 실패: 로컬 보관 후 다음 분석 전에 재전송합니다. 시트 예약은 유지됩니다.")
-        finally:
-            self._active = None
+                _atomic_write_bytes(
+                    path,
+                    json.dumps({"endpoint": self.url, "user": self.user, "payload": payload}).encode("utf-8"),
+                )
+            try:
+                self._post("finish", **payload)
+                with _PENDING_LOCK:
+                    path.unlink(missing_ok=True)
+            except SheetsPoolError:
+                print("  - 결과 기록 전송 실패: 로컬 보관 후 다음 분석 전에 재전송합니다. 시트 예약은 유지됩니다.")
+            finally:
+                self._active = None
 
     def status(self):
         result = self._post("status")
@@ -243,10 +311,14 @@ class SheetsKeyPool(GeminiKeyPool):
         return result
 
 
-def create_pool():
-    mode = os.getenv("GEMINI_POOL_MODE", "sheets").strip().lower()
+def create_pool(models=None):
+    raw_mode = os.getenv("GEMINI_POOL_MODE", "").strip().lower()
+    if not raw_mode:
+        mode = "sheets" if os.getenv("GEMINI_POOL_URL", "").strip() else "local"
+    else:
+        mode = raw_mode
     if mode == "local":
-        return GeminiKeyPool()
+        return GeminiKeyPool(models=models)
     if mode != "sheets":
         raise SheetsPoolError("GEMINI_POOL_MODE는 sheets 또는 local이어야 합니다.")
-    return SheetsKeyPool()
+    return SheetsKeyPool(models=models)

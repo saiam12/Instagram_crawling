@@ -28,7 +28,10 @@ def foreground_login():
 
     profile = os.path.join(DOWNLOAD_DIR, ".edge-login")
     with sync_playwright() as playwright:
-        context = playwright.chromium.launch_persistent_context(profile, channel="msedge", headless=False)
+        try:
+            context = playwright.chromium.launch_persistent_context(profile, channel="msedge", headless=False)
+        except Exception:
+            context = playwright.chromium.launch_persistent_context(profile, channel="chrome", headless=False)
         try:
             if not any(cookie["name"] == "sessionid" and cookie["value"]
                        for cookie in context.cookies("https://www.instagram.com/")):

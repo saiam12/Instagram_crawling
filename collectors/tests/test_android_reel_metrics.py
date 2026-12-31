@@ -142,6 +142,455 @@ class AndroidReelMetricTests(unittest.TestCase):
                 self.assertEqual(driver.opened_urls, [url, url] if persists else [url])
                 self.assertEqual(result.metrics["saved_count"], 4)
 
+    def test_instagram_crash_dialog_restarts_immediately_without_waiting_one_minute(self):
+        crash_dialog = """<hierarchy>
+          <node text="Instagram keeps stopping" resource-id="android:id/alertTitle" />
+          <node text="App info" resource-id="android:id/aerr_app_info" bounds="[0,0][100,100]" />
+          <node text="Close app" resource-id="android:id/aerr_close" bounds="[0,100][100,200]" />
+        </hierarchy>"""
+        verified = REEL_XML.replace("</hierarchy>", """
+          <node resource-id="com.instagram.android:id/clips_caption_component">
+            <node text="겨울 코디를 소개합니다 #패션" />
+          </node>
+        </hierarchy>""")
+        url = "https://www.instagram.com/reels/CODE123/"
+        driver = FakeDriver([crash_dialog, verified])
+        now = [0.0]
+        restarts = []
+        driver.focused_instagram_crash = lambda: "crash_win" if not restarts else ""
+        driver.restart_unresponsive_instagram = lambda: restarts.append(now[0])
+        with patch("src.reels.android_reel_metrics.time.monotonic", side_effect=lambda: now[0]), \
+             patch("src.reels.android_reel_metrics.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+            result = AndroidReelMetricsEnricher(driver=driver).enrich(
+                url, expected_username="creator", expected_caption="겨울 코디를 소개합니다",
+            )
+        # Crash dialog ("keeps stopping" -> "Close app") has no Wait option and must restart immediately without 60s delay.
+        self.assertEqual(len(restarts), 1)
+        self.assertLess(restarts[0], 5.0)
+        self.assertEqual(driver.opened_urls, [url, url])
+        self.assertEqual(result.metrics["saved_count"], 4)
+
+    def test_adb_driver_detects_focused_instagram_crash_and_trims_temporary_caches(self):
+        driver = AdbAndroidUiDriver(Path("adb.exe"), device_id="emulator-5554")
+        window_dump = "  mCurrentFocus=Window{9a1b2c3 u0 Application Error: com.instagram.android}\n"
+        with patch.object(driver, "_run", return_value=subprocess.CompletedProcess([], 0, window_dump, "")) as run:
+            self.assertEqual(driver.focused_instagram_crash(), "9a1b2c3")
+            self.assertTrue(driver.trim_temporary_caches())
+        shell_commands = [" ".join(call.args) for call in run.call_args_list]
+        self.assertTrue(any("view_window_" in cmd and "com.instagram.android/cache" in cmd and "pm clear" not in cmd for cmd in shell_commands))
+
+    def test_worker_trims_temporary_caches_periodically_during_long_runs(self):
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            for idx in range(1, 5):
+                worker_mod.enqueue_android_metric_job(
+                    directory,
+                    {"url": f"https://www.instagram.com/reels/CODE{idx}/", "collected_at": "2026-11-10T00:00:00Z"},
+                )
+            trim_calls = []
+
+            class FakeEnricher:
+                def trim_temporary_caches(self) -> bool:
+                    trim_calls.append("trim")
+                    return True
+
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    return AndroidMetricResult(metrics={"share_count": 10})
+
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=FakeEnricher()), \
+                 patch.object(worker_mod, "ANDROID_CACHE_TRIM_INTERVAL_REELS", 2, create=True):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            # Once at startup + after reel #2 and reel #4
+            self.assertEqual(len(trim_calls), 3)
+
+    def test_enricher_recover_emulator_relaunches_crashed_avd_and_enforces_cooldown(self):
+        import os
+        with tempfile.TemporaryDirectory() as sdk_dir:
+            sdk = Path(sdk_dir)
+            adb = sdk / "platform-tools" / "adb.exe"
+            emulator = sdk / "emulator" / "emulator.exe"
+            adb.parent.mkdir(parents=True)
+            emulator.parent.mkdir(parents=True)
+            adb.touch()
+            emulator.touch()
+
+            calls: list[list[str]] = []
+            restarted = [False]
+
+            def fake_run(cmd, **kwargs):
+                args = [str(part) for part in cmd]
+                calls.append(args)
+                if args[0].lower().endswith("powershell.exe"):
+                    restarted[0] = True
+                    return subprocess.CompletedProcess(args, 0, "", "")
+                if args[-1] == "devices":
+                    stdout = "List of devices attached\nemulator-5554\tdevice\n" if restarted[0] else "List of devices attached\n"
+                    return subprocess.CompletedProcess(args, 0, stdout, "")
+                if "sys.boot_completed" in args:
+                    return subprocess.CompletedProcess(args, 0, "1\n" if restarted[0] else "", "")
+                if "com.instagram.android" in args:
+                    return subprocess.CompletedProcess(args, 0, "package:/data/app/ig/base.apk\n", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            now = [100.0]
+            with patch.dict(os.environ, {"INSTAGRAM_ANDROID_AVD": "Small_Phone", "INSTAGRAM_ANDROID_DEVICE_ID": "emulator-5554"}, clear=False), \
+                 patch("src.reels.android_reel_metrics.subprocess.run", side_effect=fake_run), \
+                 patch("src.reels.android_reel_metrics.time.monotonic", side_effect=lambda: now[0]), \
+                 patch("src.reels.android_reel_metrics.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                enricher = AndroidReelMetricsEnricher(adb_path=adb, device_id="emulator-5554")
+                self.assertEqual(enricher.recover_emulator(boot_timeout_seconds=10.0), "")
+                ps_calls = [cmd for cmd in calls if cmd[0].lower().endswith("powershell.exe")]
+                self.assertEqual(len(ps_calls), 1)
+                self.assertIn("-Avd", ps_calls[0])
+                self.assertIn("Small_Phone", ps_calls[0])
+                self.assertIn("emulator-5554", ps_calls[0])
+                # Immediate second force_restart within cooldown window must be throttled
+                cooldown_error = enricher.recover_emulator(force_restart=True, boot_timeout_seconds=10.0)
+                self.assertIn("cooldown", cooldown_error.casefold())
+
+    def test_worker_auto_relaunches_crashed_emulator_and_resumes_pending_jobs(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            worker_mod.enqueue_android_metric_job(
+                directory,
+                {"url": "https://www.instagram.com/reels/CODE1/", "collected_at": "2026-11-10T00:00:00Z"},
+            )
+            online = [False]
+            enrich_calls = [0]
+            ready_checks = [0]
+            restarts = [0]
+
+            class RecoveringDeviceEnricher:
+                def _ready(self) -> str:
+                    ready_checks[0] += 1
+                    if ready_checks[0] > 10:
+                        raise RuntimeError("Worker never called recover_emulator after device crash")
+                    if not online[0] and enrich_calls[0] > 0:
+                        return "No online Android emulator was found."
+                    return ""
+
+                def reset_connection(self) -> None:
+                    pass
+
+                def recover_emulator(self, *, force_restart: bool = False) -> str:
+                    restarts[0] += 1
+                    online[0] = True
+                    return ""
+
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    enrich_calls[0] += 1
+                    if not online[0]:
+                        return AndroidMetricResult(status="unavailable", error="adb.exe: device 'emulator-5554' not found")
+                    return AndroidMetricResult(metrics={"share_count": 321})
+
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=RecoveringDeviceEnricher()), \
+                 patch.object(worker_mod, "ANDROID_DEVICE_RECONNECT_SECONDS", 0.01):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            self.assertEqual(restarts[0], 1)
+            status = json.loads(worker_mod._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["emulator_restarts"], 1)
+            self.assertEqual(status["collected"], 1)
+            self.assertEqual(status["pending"], 0)
+
+    def test_worker_escalates_to_emulator_restart_when_app_recovery_exhausted(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            for idx in range(1, 4):
+                worker_mod.enqueue_android_metric_job(
+                    directory,
+                    {"url": f"https://www.instagram.com/reels/CODE{idx}/", "collected_at": "2026-11-10T00:00:00Z"},
+                )
+            emulator_restarted = [False]
+            force_flags: list[bool] = []
+            app_recoveries = [0]
+
+            class FrozenGuestEnricher:
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    if not emulator_restarted[0]:
+                        return AndroidMetricResult(status="unavailable", error="UIAutomator returned an empty or unreadable screen.")
+                    return AndroidMetricResult(metrics={"share_count": 55})
+
+                def recover_app(self, url: str, timeout_seconds: float = 15.0) -> str:
+                    app_recoveries[0] += 1
+                    if app_recoveries[0] > 4:
+                        raise InterruptedError("Worker never escalated to recover_emulator")
+                    return "Instagram did not render a recognizable Reel surface before the timeout."
+
+                def recover_emulator(self, *, force_restart: bool = False) -> str:
+                    force_flags.append(force_restart)
+                    emulator_restarted[0] = True
+                    return ""
+
+            now = [1000.0]
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=FrozenGuestEnricher()), \
+                 patch.object(worker_mod, "ANDROID_UI_RETRY_DELAY_SECONDS", 0.0), \
+                 patch.object(worker_mod, "ANDROID_UI_RECOVERY_COOLDOWN_SECONDS", 0.0), \
+                 patch("src.reels.android_metric_worker.time.monotonic", side_effect=lambda: now[0]), \
+                 patch("src.reels.android_metric_worker.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            self.assertEqual(app_recoveries[0], 3)
+            self.assertEqual(force_flags, [True])
+            status = json.loads(worker_mod._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["emulator_restarts"], 1)
+            self.assertEqual(status["collected"], 3)
+
+    def test_worker_recovers_frozen_non_moving_screen_via_app_restart_then_emulator_reboot(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            for idx in (1, 2):
+                worker_mod.enqueue_android_metric_job(
+                    directory,
+                    {"url": f"https://www.instagram.com/reels/STUCK{idx}/", "collected_at": "2026-11-10T00:00:00Z"},
+                )
+            emulator_restarted = [False]
+            app_recoveries = [0]
+            force_flags: list[bool] = []
+
+            class FrozenNavigationEnricher:
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    if not emulator_restarted[0]:
+                        return AndroidMetricResult(
+                            status="unavailable",
+                            error="Instagram did not render a recognizable Reel surface before the timeout.",
+                        )
+                    return AndroidMetricResult(metrics={"share_count": 77})
+
+                def recover_app(self, url: str, timeout_seconds: float = 15.0) -> str:
+                    app_recoveries[0] += 1
+                    return "Instagram recovery did not render a Reel author and metric controls."
+
+                def recover_emulator(self, *, force_restart: bool = False) -> str:
+                    force_flags.append(force_restart)
+                    emulator_restarted[0] = True
+                    return ""
+
+            now = [2000.0]
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=FrozenNavigationEnricher()), \
+                 patch.object(worker_mod, "ANDROID_UI_RETRY_DELAY_SECONDS", 0.0), \
+                 patch.object(worker_mod, "ANDROID_UI_RECOVERY_COOLDOWN_SECONDS", 0.0), \
+                 patch("src.reels.android_metric_worker.time.monotonic", side_effect=lambda: now[0]), \
+                 patch("src.reels.android_metric_worker.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            self.assertGreaterEqual(app_recoveries[0], 1)
+            self.assertEqual(force_flags, [True])
+            status = json.loads(worker_mod._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["emulator_restarts"], 1)
+            self.assertEqual(status["collected"], 2)
+            self.assertEqual(status["unavailable"], 0)
+
+    def test_worker_eventually_marks_single_unrenderable_reel_unavailable_without_infinite_loop(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            worker_mod.enqueue_android_metric_job(
+                directory,
+                {"url": "https://www.instagram.com/reels/BROKEN1/", "collected_at": "2026-11-10T00:00:00Z"},
+            )
+            calls = [0]
+
+            class PoisonUrlEnricher:
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    calls[0] += 1
+                    if calls[0] > 30:
+                        raise InterruptedError("Infinite requeue loop on single broken URL")
+                    return AndroidMetricResult(
+                        status="unavailable",
+                        error="Instagram did not render a recognizable Reel surface before the timeout.",
+                    )
+
+                def recover_app(self, url: str, timeout_seconds: float = 15.0) -> str:
+                    return ""
+
+            now = [3000.0]
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=PoisonUrlEnricher()), \
+                 patch.object(worker_mod, "ANDROID_UI_RETRY_DELAY_SECONDS", 0.0), \
+                 patch.object(worker_mod, "ANDROID_UI_RECOVERY_COOLDOWN_SECONDS", 0.0), \
+                 patch("src.reels.android_metric_worker.time.monotonic", side_effect=lambda: now[0]), \
+                 patch("src.reels.android_metric_worker.time.sleep", side_effect=lambda delay: now.__setitem__(0, now[0] + delay)):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            status = json.loads(worker_mod._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["unavailable"], 1)
+            self.assertEqual(status["pending"], 0)
+
+    def test_worker_forces_emulator_reboot_on_partial_adb_command_timeout_deadlock(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            worker_mod.enqueue_android_metric_job(
+                directory,
+                {"url": "https://www.instagram.com/reels/DEADLOCK1/", "collected_at": "2026-11-10T00:00:00Z"},
+            )
+            deadlocked = [True]
+            force_flags: list[bool] = []
+            attempts = [0]
+
+            class PartialDeadlockEnricher:
+                def _ready(self) -> str:
+                    # Boot property still responds even while ActivityManager/InputDispatcher is hung!
+                    return ""
+
+                def reset_connection(self) -> None:
+                    pass
+
+                def recover_emulator(self, *, force_restart: bool = False) -> str:
+                    force_flags.append(force_restart)
+                    if force_restart:
+                        deadlocked[0] = False
+                    return ""
+
+                def enrich(self, url: str, **kwargs) -> AndroidMetricResult:
+                    attempts[0] += 1
+                    if attempts[0] > 10:
+                        raise InterruptedError("Worker never passed force_restart=True for ADB command timeout deadlock")
+                    if deadlocked[0]:
+                        return AndroidMetricResult(status="unavailable", error="ADB command timed out after 15s: shell am start")
+                    return AndroidMetricResult(metrics={"share_count": 99})
+
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=PartialDeadlockEnricher()), \
+                 patch.object(worker_mod, "ANDROID_DEVICE_RECONNECT_SECONDS", 0.01):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.01, attach_existing=False), 0)
+            self.assertEqual(force_flags, [True])
+            status = json.loads(worker_mod._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["emulator_restarts"], 1)
+            self.assertEqual(status["collected"], 1)
+
+    def test_tap_screen_center_skips_tap_when_crash_dialog_or_settings_has_focus(self):
+        driver = AdbAndroidUiDriver(Path("adb.exe"), device_id="emulator-5554")
+        driver._cached_screen_size = (720, 1280)
+        for blocked_focus in (
+            "  mCurrentFocus=Window{9e9aded u0 Application Error: com.instagram.android}\n",
+            "  mCurrentFocus=Window{798ba38 u0 com.android.settings/com.android.settings.applications.InstalledAppDetailsTop}\n",
+            "  mCurrentFocus=Window{1234567 u0 com.google.android.permissioncontroller/com.android.packageinstaller.permission.ui.GrantPermissionsActivity}\n",
+        ):
+            with patch.object(driver, "_run", return_value=subprocess.CompletedProcess([], 0, blocked_focus, "")) as run:
+                driver.tap_screen_center()
+            taps = [c.args for c in run.call_args_list if "tap" in c.args]
+            self.assertEqual(taps, [])
+
+        ig_focus = "  mCurrentFocus=Window{abc1234 u0 com.instagram.android/com.instagram.mainactivity.InstagramMainActivity}\n"
+        with patch.object(driver, "_run", side_effect=[
+            subprocess.CompletedProcess([], 0, ig_focus, ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]) as run:
+            driver.tap_screen_center()
+        taps = [c.args for c in run.call_args_list if "tap" in c.args]
+        self.assertEqual(taps, [("shell", "input", "tap", "360", "640")])
+
+    def test_blocking_system_dialogs_permission_prompts_and_settings_escape_are_auto_dismissed(self):
+        sysui_anr = """<hierarchy>
+          <node text="System UI isn't responding" resource-id="android:id/alertTitle" bounds="[40,400][680,460]" />
+          <node text="Close app" resource-id="android:id/aerr_close" clickable="true" bounds="[40,500][680,560]" />
+          <node text="Wait" resource-id="android:id/aerr_wait" clickable="true" bounds="[40,570][680,630]" />
+        </hierarchy>"""
+        perm_dialog = """<hierarchy>
+          <node text="Allow Instagram to send you notifications?" resource-id="com.android.permissioncontroller:id/permission_message" bounds="[40,400][680,480]" />
+          <node text="Allow" resource-id="com.android.permissioncontroller:id/permission_allow_button" clickable="true" bounds="[40,500][680,560]" />
+          <node text="Don't allow" resource-id="com.android.permissioncontroller:id/permission_deny_button" clickable="true" bounds="[40,570][680,630]" />
+        </hierarchy>"""
+        settings_screen = """<hierarchy>
+          <node package="com.android.settings" text="App info" resource-id="com.android.settings:id/entity_header_title" bounds="[0,100][720,200]" />
+        </hierarchy>"""
+        ig_notif_prompt = """<hierarchy>
+          <node text="Turn on notifications" resource-id="com.instagram.android:id/igds_headline_headline" bounds="[40,400][680,480]" />
+          <node text="Not now" resource-id="com.instagram.android:id/negative_button" clickable="true" bounds="[40,700][680,760]" />
+        </hierarchy>"""
+        verified = REEL_XML.replace("</hierarchy>", """
+          <node resource-id="com.instagram.android:id/clips_caption_component">
+            <node text="겨울 코디를 소개합니다 #패션" />
+          </node>
+        </hierarchy>""")
+        url = "https://www.instagram.com/reels/CODE123/"
+        driver = FakeDriver([sysui_anr, perm_dialog, settings_screen, ig_notif_prompt, verified])
+        with patch("src.reels.android_reel_metrics.time.sleep"):
+            result = AndroidReelMetricsEnricher(driver=driver, ui_delay_seconds=0.1).enrich(
+                url, expected_username="creator", expected_caption="겨울 코디를 소개합니다",
+            )
+        self.assertEqual(result.status, "collected")
+        self.assertEqual(result.metrics["saved_count"], 4)
+        self.assertIn("[40,570][680,630]", driver.tapped_bounds)
+        self.assertIn("[40,700][680,760]", driver.tapped_bounds)
+        self.assertGreaterEqual(driver.back_count, 1)
+
+    def test_emulator_display_prep_disables_sleep_keyguard_and_animations_once_per_boot(self):
+        commands: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            args = [str(part) for part in cmd]
+            commands.append(args)
+            if args[-2:] == ["avd", "name"]:
+                return subprocess.CompletedProcess(args, 0, "Small_Phone\nOK\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        enricher = AndroidReelMetricsEnricher(adb_path=Path("adb.exe"), device_id="emulator-5554")
+        fake_driver = AdbAndroidUiDriver(Path("adb.exe"), device_id="emulator-5554")
+        enricher._driver = fake_driver
+        enricher._driver_is_external = False
+        with patch.object(fake_driver, "ensure_ready"), \
+             patch("src.reels.android_reel_metrics.subprocess.run", side_effect=fake_run):
+            self.assertEqual(enricher._ready(), "")
+            enricher._last_ready_check = float("-inf")
+            self.assertEqual(enricher._ready(), "")
+        prep_calls = [c for c in commands if any("window_animation_scale" in part for part in c)]
+        self.assertEqual(len(prep_calls), 1)
+        joined = " ".join(prep_calls[0])
+        self.assertIn("stayon true", joined)
+        self.assertIn("dismiss-keyguard", joined)
+
+        commands.clear()
+        phone_enricher = AndroidReelMetricsEnricher(adb_path=Path("adb.exe"), device_id="R3CN30ABCDE")
+        phone_driver = AdbAndroidUiDriver(Path("adb.exe"), device_id="R3CN30ABCDE")
+        phone_enricher._driver = phone_driver
+        phone_enricher._driver_is_external = False
+        with patch.object(phone_driver, "ensure_ready"), \
+             patch("src.reels.android_reel_metrics.subprocess.run", side_effect=fake_run):
+            self.assertEqual(phone_enricher._ready(), "")
+        self.assertEqual([c for c in commands if any("window_animation_scale" in part for part in c)], [])
+
+    def test_worker_preserves_profile_view_count_across_disconnect_and_runs_idle_proactive_memory_restart(self):
+        import json
+        from src.reels import android_metric_worker as worker_mod
+        with tempfile.TemporaryDirectory() as directory:
+            paths = worker_mod._android_metric_queue_paths(directory)
+            paths["pending"].mkdir(parents=True, exist_ok=True)
+            job_payload = {
+                "job_id": "view-1",
+                "kind": "profile_view_count",
+                "attempts": 0,
+                "target": {
+                    "url": "https://www.instagram.com/reels/VIEW1/",
+                    "username": "creator",
+                    "collected_at": "2026-11-10T00:00:00Z",
+                },
+            }
+            worker_mod.write_json_atomic(paths["pending"] / "view-1.json", job_payload)
+            calls = [0]
+            proactive_checks = [0]
+
+            class ViewAndIdleEnricher:
+                def reset_connection(self) -> None:
+                    pass
+
+                def collect_profile_view_count(self, url: str, username: str, **kwargs) -> AndroidMetricResult:
+                    calls[0] += 1
+                    if calls[0] == 1:
+                        return AndroidMetricResult(status="unavailable", error="adb.exe: device offline")
+                    return AndroidMetricResult(metrics={"view_count": 12345}, observed_username=username)
+
+                def proactive_restart_if_memory_high(self) -> bool:
+                    proactive_checks[0] += 1
+                    return proactive_checks[0] == 1
+
+            with patch.object(worker_mod, "AndroidReelMetricsEnricher", return_value=ViewAndIdleEnricher()), \
+                 patch.object(worker_mod, "ANDROID_DEVICE_RECONNECT_SECONDS", 0.01):
+                self.assertEqual(worker_mod.run_android_metric_worker(directory, idle_seconds=0.02, attach_existing=False), 0)
+            self.assertEqual(calls[0], 2)
+            self.assertEqual(proactive_checks[0], 1)
+            status = json.loads(paths["status"].read_text(encoding="utf-8"))
+            self.assertEqual(status["emulator_restarts"], 1)
+
     def test_matching_author_and_caption_verify_without_copying_link(self):
         caption = "겨울 바지 고민 끝… 요거 하나면 " + "가" * 320
         title = caption[:300] + "..."

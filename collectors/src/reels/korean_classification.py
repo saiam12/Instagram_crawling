@@ -196,19 +196,35 @@ def materialize_korean_overrides(data_dir: Path | str) -> int:
         if data_dir.parent.name == ".datasets":
             from .fashion_beauty_collection import publish_dataset_outputs
             from .fashion_beauty_scheduler import DatasetConfig
+            from .fashion_analyzer import _analysis_output_path, _write_json_atomic
             publish_dataset_outputs(DatasetConfig(data_dir.name, data_dir, ()))
-            analysis = data_dir.parent.parent / f"{data_dir.name}_reel_analysis.json"
+            candidates = {
+                _analysis_output_path(data_dir),
+                data_dir.parent.parent / f"{data_dir.name}_reel_analysis.json",
+            }
+            for analysis in candidates:
+                if analysis.is_file():
+                    _write_json_atomic(analysis, None, data_root=data_dir)
+        else:
+            from .fashion_analyzer import _analysis_output_path, _write_json_atomic
+            analysis = _analysis_output_path(data_dir)
             if analysis.is_file():
-                from .fashion_analyzer import _write_json_atomic
-                _write_json_atomic(analysis, None)
+                _write_json_atomic(analysis, None, data_root=data_dir)
         return len(rows)
     finally:
         lock.release()
 
 
-def save_korean_override(data_dir: Path | str, reel_url: str, value: bool | None) -> dict[str, Any]:
+def save_korean_override(
+    data_dir: Path | str,
+    reel_url: str,
+    value: bool | None,
+    *,
+    materialize: bool = True,
+) -> dict[str, Any]:
     from .process_lock import AtomicProcessLock
     from .reel_records import normalize_reel_url
+    from .reel_store import replace_file_with_retry
 
     if value is not None and type(value) is not bool:
         raise ValueError("korean must be true, false, or null")
@@ -230,11 +246,13 @@ def save_korean_override(data_dir: Path | str, reel_url: str, value: bool | None
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump({"version": 1, "records": entries}, handle, ensure_ascii=False, indent=2)
                 handle.write("\n")
-            os.replace(temporary, path)
+            replace_file_with_retry(temporary, path)
         finally:
             temporary.unlink(missing_ok=True)
     finally:
         lock.release()
+    if not materialize:
+        return {**entry, "exported": False, "deferred": True}
     try:
         count = materialize_korean_overrides(data_dir)
         return {**entry, "exported": True, "rows": count}

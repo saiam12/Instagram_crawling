@@ -1,7 +1,11 @@
 [CmdletBinding()]
-param()
+param(
+    [ValidateRange(1024, 65535)][int]$Port = 8765
+)
 $ErrorActionPreference = 'Stop'
-$record = Join-Path (Split-Path -Parent $PSScriptRoot) 'runtime\monitor\server.json'
+$runtimeDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'runtime\monitor'
+$portRecord = Join-Path $runtimeDir "server-$Port.json"
+$record = if (Test-Path -LiteralPath $portRecord) { $portRecord } else { Join-Path $runtimeDir 'server.json' }
 if (-not (Test-Path -LiteralPath $record)) { Write-Host 'Monitor is not running.'; return }
 $state = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
 $serverPath = Join-Path $PSScriptRoot 'backend\server.py'

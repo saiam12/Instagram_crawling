@@ -20,14 +20,14 @@
   });
   Object.assign(labels, {daily_lookbook:"데일리 룩북", fashion_recommendation:"패션 추천", fashion_review:"패션 후기", fashion_tips:"패션 팁", life_hack_tutorial:"생활 팁·사용법", meme:"밈", mirror_selfie_fashion_review:"거울 셀피·패션 후기", outfit_lookbook:"착장 룩북", parenting_item_review:"육아용품 후기", quote_aesthetic:"문구·감성 영상", reaction:"리액션", short_form_transition:"전환 연출", sketch_comedy:"코미디 상황극", street_fashion_portrait:"스트리트 패션 인물", streetwear_lookbook:"스트리트웨어 룩북"});
   const facetLabel = (field,value) => value === "all" ? (field === "ages" ? "전 연령" : field === "genders" ? "성별 무관" : label(value)) : label(value);
-  const chartSpecs = [{id:"content", field:"content_type", title:"콘텐츠 유형"}, {id:"ages", field:"ages", title:"추천 연령"}, {id:"genders", field:"genders", title:"추천 성별"}, {id:"hook", field:"hook_strength", title:"훅 강도"}, {id:"hook-type", field:"hook_type", title:"훅 유형"}, {id:"appeals", field:"appeals", title:"소구 유형"}, {id:"duration", field:"duration", title:"장면 기준 길이"}];
-  const cohortSpecs = [...chartSpecs.filter(item=>item.field !== "duration"),
+  const chartSpecs = [{id:"content", field:"content_type", title:"콘텐츠 유형"}, {id:"ages", field:"ages", title:"추천 연령"}, {id:"genders", field:"genders", title:"추천 성별"}, {id:"hook", field:"hook_strength", title:"훅 강도"}, {id:"hook-type", field:"hook_type", title:"훅 유형"}, {id:"appeals", field:"appeals", title:"소구 유형"}];
+  const cohortSpecs = [...chartSpecs,
     {field:"cut_speed",title:"편집 속도"}, {field:"opening_layout",title:"첫 장면 화면 구성"}];
   const ranges = ["0–15초 미만", "15–30초 미만", "30–60초 미만", "60–120초 미만", "120초 이상", "미상"];
   const initialFilter = () => ({q:"", type:"*", gender:"*", korean:"all", dimension:"", value:""});
-  let snapshot = null, filter = initialFilter(), page = 1, busy = false, revision = 0, searchTimer, shortcodeTimer;
+  let snapshot = null, filter = initialFilter(), page = 1, busy = false, revision = 0, searchTimer, shortcodeTimer, persistTimer;
   let shortcodeSearch="";
-  const cache = (operation, value) => window.CollectorWorkspaceCache.action("collector-monitor-analysis", operation, value);
+  const cache = (operation, value, key) => window.CollectorWorkspaceCache.action("collector-monitor-analysis", operation, value, key);
   const node = (tag, text, cls="") => { const item = document.createElement(tag); if (text !== undefined) item.textContent = text; item.className = cls; return item; };
   const when = value => Number.isFinite(Date.parse(value)) ? date.format(new Date(value)) : "시각 미상";
   const durationKey = row => row.duration === null ? "5" : row.duration < 15 ? "0" : row.duration < 30 ? "1" : row.duration < 60 ? "2" : row.duration < 120 ? "3" : "4";
@@ -56,15 +56,36 @@
         && objects(row.scenes, ["description"], 100) && Number.isSafeInteger(row.scene_count) && row.scene_count >= row.scenes.length
         && row.scenes.every(scene => [scene.start, scene.end].every(value => value === null || (Number.isFinite(value) && value >= 0))));
   }
-  async function persist() {
+  async function persistSnapshot() {
     if (!snapshot || comparisonMode) return;
+    clearTimeout(persistTimer);
     const current = ++revision;
+    const savedAt = new Date().toISOString();
     try {
-      await cache("put", {version:1, snapshot, filter:{...filter}, page, shortcodeSearch, metricBoard:metricBoard.snapshot(), savedAt:new Date().toISOString()});
+      await Promise.all([
+        cache("put", {version:1, snapshot, savedAt}, "data"),
+        cache("put", {version:1, filter:{...filter}, page, shortcodeSearch, metricBoard:metricBoard.snapshot(), savedAt}, "state"),
+        cache("delete", undefined, "last"),
+      ]);
       if (current === revision) $("analysis-cache").textContent = "분석 스냅샷과 필터를 자동 저장했습니다. 다음 방문 시 복원됩니다.";
     } catch {
       if (current === revision) $("analysis-cache").textContent = "브라우저에 저장하지 못했습니다. 현재 분석 화면은 유지됩니다. 저장 공간을 확인하세요.";
     }
+  }
+  async function flushPersistState() {
+    if (!snapshot || comparisonMode) return;
+    const current = ++revision;
+    try {
+      await cache("put", {version:1, filter:{...filter}, page, shortcodeSearch, metricBoard:metricBoard.snapshot(), savedAt:new Date().toISOString()}, "state");
+      if (current === revision) $("analysis-cache").textContent = "분석 스냅샷과 필터를 자동 저장했습니다. 다음 방문 시 복원됩니다.";
+    } catch {
+      if (current === revision) $("analysis-cache").textContent = "브라우저에 저장하지 못했습니다. 현재 분석 화면은 유지됩니다. 저장 공간을 확인하세요.";
+    }
+  }
+  function persist() {
+    if (!snapshot || comparisonMode) return;
+    clearTimeout(persistTimer);
+    persistTimer = setTimeout(flushPersistState, 250);
   }
   function options(select, field, title) {
     select.replaceChildren();
@@ -110,10 +131,6 @@
       && (!q || [row.reel_id,row.summary,row.hook,row.hook_type,row.body,...row.points.map(point => point.point)].join(" ").toLocaleLowerCase().includes(q)));
   }
   function chart(spec, rows) {
-    if (spec.field === "duration") {
-
-      return;
-    }
     const target = $("chart-"+spec.id), counts = new Map();
     for (const row of rows) for (const value of new Set(values(row,spec.field))) counts.set(value,(counts.get(value)||0)+1);
     const entries = [...counts].sort((a,b) => spec.field === "duration" ? Number(a[0])-Number(b[0]) : b[1]-a[1] || a[0].localeCompare(b[0])).slice(0,10);
@@ -344,7 +361,7 @@
         setCohortComparison(data);
       } else {
         if (!validSnapshot(data)) throw new Error("분석 응답 형식을 확인하지 못했습니다. 모니터를 새로고침하세요.");
-        setSnapshot(data); await persist();
+        setSnapshot(data); await persistSnapshot();
       }
     } catch(error) {
       $("analysis-error").textContent=(error.name==="AbortError" ? "분석 파일 읽기 시간이 초과됐습니다." : error.message)+" 이전 스냅샷은 유지됩니다."; $("analysis-error").hidden=false;
@@ -383,7 +400,12 @@
       return;
     }
     try {
-      const saved=await cache("get");
+      const [savedData, savedState, legacySaved] = await Promise.all([
+        cache("get", undefined, "data"),
+        cache("get", undefined, "state"),
+        cache("get", undefined, "last"),
+      ]);
+      const saved = savedData ? {...savedData, ...(savedState || {})} : legacySaved;
       if(saved?.version===1 && validSnapshot(saved.snapshot)) {
         if(saved.filter && ["q","type","gender","dimension","value"].every(key=>typeof saved.filter[key]==="string" && saved.filter[key].length<=200)) filter={...saved.filter,korean:["all","true","false","unknown"].includes(saved.filter.korean)?saved.filter.korean:"all"};
         if(!chartSpecs.some(spec=>spec.field===filter.dimension) || (filter.dimension==="duration" && !/^[0-5]$/.test(filter.value))) filter.dimension=filter.value="";

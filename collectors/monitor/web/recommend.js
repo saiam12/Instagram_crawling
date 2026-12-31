@@ -11,7 +11,7 @@
   const briefSummary = brief => [...Object.keys(labels).filter(id => typeof brief[id] === "string" && brief[id].trim()).map(id => `${labels[id]}: ${brief[id]}`),...(Number.isSafeInteger(brief.follower_count) ? [`내 계정 팔로워: ${brief.follower_count.toLocaleString("ko-KR")}`] : [])].join(" · ");
   const token = document.querySelector('meta[name="monitor-token"]').content;
   let search = null, ready = false, searching = false, generating = false, sequence = 0;
-  let requestId = "", jobId = "", timer;
+  let requestId = "", jobId = "", timer, persistTimer;
   let lastResult = null, searchFresh = false, restoring = true, hasCache = false, deleting = false, cacheRevision = 0;
   const number = new Intl.NumberFormat("ko-KR");
   const seconds = new Intl.NumberFormat("ko-KR", {maximumFractionDigits:1});
@@ -31,6 +31,7 @@
   }
   function formValues() { return {dataset: $("dataset").value, country:$("reference-country").value, follower_count:$("follower_count").value.trim(), ...Object.fromEntries(fields.map(id => [id, $(id).value]))}; }
   async function persist() {
+    clearTimeout(persistTimer);
     if (restoring || deleting) return false;
     const revision = ++cacheRevision;
     const workspace = {version:1, savedAt:new Date().toISOString(), form:formValues(), search, result:lastResult, jobId};
@@ -135,7 +136,8 @@
     $("references").replaceChildren(node("p", "조건이 바뀌었습니다. 사례를 다시 검색하세요.", "rec-empty-small"));
     $("source-note").textContent = "새 조건으로 검색한 사례를 기획안 생성에 사용합니다.";
     $("plan-state").textContent = "조건 변경 · 검색 필요";
-    feedback("generation-status", "기존 기획안이 있다면 이전 조건의 결과입니다."); buttons(); persist();
+    feedback("generation-status", "기존 기획안이 있다면 이전 조건의 결과입니다."); buttons();
+    clearTimeout(persistTimer); persistTimer = setTimeout(() => persist(), 250);
   }
   function validate() {
     let first;
@@ -170,7 +172,15 @@
       if (ref.follower_collected_at !== ref.collected_at && Number.isFinite(Date.parse(ref.follower_collected_at))) article.append(node("small","팔로워 수집 · "+date.format(new Date(ref.follower_collected_at))));
       const duration = ref.video_duration_seconds;
       article.append(node("small", Number.isFinite(duration) && duration > 0 ? `영상 길이 ${seconds.format(duration)}초${ref.duration_source === "analysis_scene_end" ? " · 분석 장면 기준 근사값" : " · 분석 파일 값"}` : "영상 길이 미확인"));
-      const details = node("details", ""); details.append(node("summary", "전송할 텍스트·지표 보기"), node("pre", JSON.stringify(ref, null, 2))); article.append(details); return article;
+      const details = node("details", ""), pre = node("pre", "");
+      details.append(node("summary", "전송할 텍스트·지표 보기"), pre);
+      details.addEventListener("toggle", () => {
+        if (details.open && !pre.dataset.loaded) {
+          pre.textContent = JSON.stringify(ref, null, 2);
+          pre.dataset.loaded = "1";
+        }
+      });
+      article.append(details); return article;
     }));
     if (!data.references.length) $("references").append(node("p", "유사한 사례가 없습니다. 제품이나 핵심 소구점을 더 넓은 표현으로 바꿔 보세요.", "rec-empty-small"));
     $("brief-summary").hidden = false; $("brief-summary").textContent = briefSummary(data.brief);

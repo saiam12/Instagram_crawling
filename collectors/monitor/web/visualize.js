@@ -31,35 +31,93 @@
     return node;
   };
   const fmt = value => value === null || value === undefined ? "—" : number.format(value);
-  const time = row => Date.parse(row.collected_at) || 0;
+  const time = row => row._ts ?? (Date.parse(row.collected_at) || 0);
   const date = value => value && Number.isFinite(Date.parse(value)) ? dates.format(new Date(value)) : "시각 없음";
-  const cacheAction = (action, value) => window.CollectorWorkspaceCache.action("collector-monitor-visualization", action, value);
+  const cacheAction = (action, value, key) => window.CollectorWorkspaceCache.action("collector-monitor-visualization", action, value, key);
+  let saveStateTimer = null;
+
+  function indexDatasets(datasets) {
+    for (const sheet of datasets) {
+      if (!Array.isArray(sheet?.rows)) continue;
+      for (const row of sheet.rows) {
+        if (row && typeof row === "object") {
+          Object.defineProperty(row, "_ts", {value: Date.parse(row.collected_at) || 0, configurable: true});
+        }
+      }
+    }
+    return datasets;
+  }
 
   function cacheNotice(message, failed = false) {
     $("cache-status").textContent = message;
     $("cache-status").classList.toggle("cache-error", failed);
   }
 
-  async function saveWorkspace() {
-    if (!state.datasets.length) return;
-    const revision = ++state.cacheRevision;
-    const workspace = {
-      version: 1, datasets: state.datasets, filename: state.filename, warnings: state.warnings, charts: state.charts, columns:state.columns, chartHeight:state.chartHeight, chartWidth:state.chartWidth,
-      savedAt: new Date().toISOString(), publisherQuery: state.publisherQuery, highlightKorean: $("highlight-korean").checked,
-      selection: Object.fromEntries(["sheet-select", "visual-round", "visual-korean", "visual-scope", "time-bucket"].map(id => [id, $(id).value]))
+  function currentWorkspaceState(savedAt = new Date().toISOString()) {
+    return {
+      version: 1,
+      filename: state.filename,
+      charts: state.charts,
+      columns: state.columns,
+      chartHeight: state.chartHeight,
+      chartWidth: state.chartWidth,
+      savedAt,
+      publisherQuery: state.publisherQuery,
+      highlightKorean: $("highlight-korean").checked,
+      selection: Object.fromEntries(["sheet-select", "visual-round", "visual-korean", "visual-scope", "time-bucket"].map(id => [id, $(id).value])),
     };
+  }
+
+  async function saveWorkspaceData() {
+    if (!state.datasets.length) return;
+    clearTimeout(saveStateTimer);
+    const revision = ++state.cacheRevision;
+    const savedAt = new Date().toISOString();
+    const dataRecord = {version: 1, datasets: state.datasets, filename: state.filename, warnings: state.warnings, savedAt};
+    const stateRecord = currentWorkspaceState(savedAt);
     cacheNotice("현재 파일과 필터를 이 브라우저에 저장하고 있습니다…");
     try {
-      await cacheAction("put", workspace);
+      await Promise.all([
+        cacheAction("put", dataRecord, "data"),
+        cacheAction("put", stateRecord, "state"),
+        cacheAction("delete", undefined, "last"),
+      ]);
       if (revision !== state.cacheRevision) return;
       state.hasCache = true;
-      cacheNotice(`${workspace.filename} · ${date(workspace.savedAt)} 자동 저장 · 다음 방문 시 복원됩니다.`);
+      cacheNotice(`${state.filename} · ${date(savedAt)} 자동 저장 · 다음 방문 시 복원됩니다.`);
     } catch {
       if (revision !== state.cacheRevision) return;
       cacheNotice("브라우저에 작업을 저장하지 못했습니다. 저장 공간·브라우저 설정을 확인하세요. 현재 그래프는 계속 사용할 수 있습니다.", true);
     } finally {
       $("delete-cache").disabled = !state.hasCache;
     }
+  }
+
+  async function flushWorkspaceState() {
+    if (!state.datasets.length) return;
+    const revision = ++state.cacheRevision;
+    const stateRecord = currentWorkspaceState();
+    try {
+      await cacheAction("put", stateRecord, "state");
+      if (revision !== state.cacheRevision) return;
+      state.hasCache = true;
+      cacheNotice(`${state.filename} · ${date(stateRecord.savedAt)} 자동 저장 · 다음 방문 시 복원됩니다.`);
+    } catch {
+      if (revision !== state.cacheRevision) return;
+      cacheNotice("브라우저에 작업을 저장하지 못했습니다. 저장 공간·브라우저 설정을 확인하세요. 현재 그래프는 계속 사용할 수 있습니다.", true);
+    } finally {
+      $("delete-cache").disabled = !state.hasCache;
+    }
+  }
+
+  function saveWorkspace(immediate = false) {
+    if (!state.datasets.length) return;
+    clearTimeout(saveStateTimer);
+    if (immediate === true) {
+      flushWorkspaceState();
+      return;
+    }
+    saveStateTimer = setTimeout(flushWorkspaceState, 250);
   }
 
   function validWorkspace(value) {
@@ -81,13 +139,18 @@
     const sequence = state.sequence;
     cacheNotice("이전에 저장한 작업을 확인하고 있습니다…");
     try {
-      const saved = await cacheAction("get");
+      const [savedData, savedState, legacySaved] = await Promise.all([
+        cacheAction("get", undefined, "data"),
+        cacheAction("get", undefined, "state"),
+        cacheAction("get", undefined, "last"),
+      ]);
+      const saved = savedData ? {...savedData, ...(savedState || {})} : legacySaved;
       if (sequence !== state.sequence || state.datasets.length) return;
       if (!saved) {cacheNotice("파일과 시트·회차·지표 설정을 이 브라우저에 자동 저장합니다."); return;}
       state.hasCache = true;
       $("delete-cache").disabled = false;
       if (!validWorkspace(saved)) throw new Error("cache format");
-      state.datasets = saved.datasets.map(sheet => ({...sheet, rows:window.CollectorKorean.restore(sheet.rows)}));
+      state.datasets = indexDatasets(saved.datasets.map(sheet => ({...sheet, rows:window.CollectorKorean.restore(sheet.rows)})));
       state.filename = saved.filename;
       state.chartHeight = Number.isFinite(saved.chartHeight) ? Math.min(maxChartHeight, Math.max(minChartHeight, saved.chartHeight)) : defaultChartHeight;
       grid.style.setProperty("--chart-height", `${state.chartHeight}px`);
@@ -105,11 +168,10 @@
       $("publisher-search").value = state.publisherQuery;
       $("highlight-korean").checked = saved.highlightKorean === true;
       options($("sheet-select"), state.datasets.map((item, i) => [String(i), `${item.name} · ${fmt(item.rows.length)}건`]), selection["sheet-select"]);
-      sheetChanged(selection);
+      sheetChanged(selection, false);
       for (const id of ["visual-korean", "visual-scope", "time-bucket"]) {
         if ([...$(id).options].some(option => option.value === selection[id])) $(id).value = selection[id];
       }
-      render();
       $("visual-empty").hidden = true;
       $("visual-results").hidden = false;
       render();
@@ -166,17 +228,18 @@
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "파일을 읽지 못했습니다.");
       if (sequence !== state.sequence) return;
-      state.datasets = data.datasets;
+      state.datasets = indexDatasets(data.datasets);
       state.filename = file.name;
       state.warnings = data.warnings;
+      window.CollectorScatter?.clearSelection?.();
       options($("sheet-select"), state.datasets.map((item, i) => [String(i), `${item.name} · ${fmt(item.rows.length)}건`]), "0");
-      sheetChanged();
+      sheetChanged({}, false);
       $("visual-empty").hidden = true;
       $("visual-results").hidden = false;
       render();
       $("file-status").textContent = `${file.name} · ${fmt(file.size / 1024 / 1024)} MiB · ${fmt(state.datasets.length)}개 데이터 시트를 읽었습니다.`;
       if (data.warnings.length) error(`일부 시트는 제외했습니다. ${data.warnings.join(" / ")}`);
-      saveWorkspace();
+      saveWorkspaceData();
     } catch (failure) {
       if (sequence !== state.sequence) return;
       $("data-file").value = "";
@@ -191,13 +254,14 @@
     }
   }
 
-  function sheetChanged(selection = {}) {
+  function sheetChanged(selection = {}, shouldRender = true) {
+    window.CollectorScatter?.clearSelection?.();
     const rows = state.datasets[Number($("sheet-select").value)]?.rows || [];
     const rounds = [...new Set(rows.map(row => row.collection_number).filter(value => value !== null))].sort((a, b) => a - b);
     const entries = [["all", "전체 회차"], ...rounds.map(value => [String(value), `${value}차 수집`])];
     if (rows.some(row => row.collection_number === null)) entries.push(["unknown", "회차 미지정"]);
     options($("visual-round"), entries, selection["visual-round"] || "all");
-    render();
+    if (shouldRender) render();
   }
 
   function svgNode(tag, attrs = {}, text) {
@@ -295,7 +359,16 @@
   function preview(rows) {
     const host = $("visual-rows");
     host.replaceChildren();
-    for (const row of [...rows].sort((a, b) => time(b) - time(a)).slice(0, 20)) {
+    const topRows = [];
+    for (const row of rows) {
+      const ts = time(row);
+      if (topRows.length === 20 && ts <= time(topRows[19])) continue;
+      let pos = topRows.length;
+      while (pos > 0 && ts > time(topRows[pos - 1])) pos--;
+      topRows.splice(pos, 0, row);
+      if (topRows.length > 20) topRows.pop();
+    }
+    for (const row of topRows) {
       const tr = el("tr"), identity = el("td");
       identity.append(safeLink(row, row.title || reelLabel(row)), el("small", "preview-author", `${reelLabel(row)} · ${window.CollectorKorean.label(row)}`));
       tr.append(identity, el("td", "", date(row.collected_at)), el("td", "", row.collection_number ? `${row.collection_number}차` : "미지정"), ...Object.keys(metrics).map(key => el("td", "numeric", fmt(row[key]))));
@@ -325,16 +398,20 @@
     selected = selected.filter(row => window.CollectorKorean.matches(row, korean));
     $("visual-count").textContent = fmt(selected.length);
     $("visual-unique").textContent = `URL 기준 릴스 ${fmt(new Set(selected.filter(row => row.url).map(row => row.url)).size)}개`;
-    renderChartBoard(selected);
+    if (!$("metrics-panel").hidden) {
+      renderChartBoard(selected);
+    }
     $("selection-note").textContent = `${state.filename} / ${sheet.name} · 릴스 구분 ${$("visual-korean").selectedOptions[0].textContent} · 회차·시간 그래프 ${fmt(filtered.length)}건 · 지표 그래프 ${fmt(selected.length)}건 (${$("visual-scope").selectedOptions[0].textContent}) · 0은 실제 값으로 포함`;
     const hasUnclassified = sheet.rows.some(row => window.CollectorKorean.value(row) === null);
     $("korean-note").textContent = `미확인은 -로 표시합니다.${hasUnclassified ? " · 저장된 korean 값으로 한국·외국을 구분합니다. 최신 분류는 원본을 다시 선택하세요." : ""}`;
-    const counts = new Map();
-    for (const row of filtered) {const key = row.collection_number || 0; counts.set(key, (counts.get(key) || 0) + 1);}
-    const rounds = [...counts].sort((a, b) => (a[0] || Infinity) - (b[0] || Infinity)).map(([key, value]) => ({label: key ? `${key}차` : "미지정", value}));
-    barChart("round-chart", rounds, "회차별 수집 기록");
-    barChart("time-chart", timeline(filtered), "시간대별 수집량");
-    preview(selected);
+    if (!$("trends-panel").hidden) {
+      const counts = new Map();
+      for (const row of filtered) {const key = row.collection_number || 0; counts.set(key, (counts.get(key) || 0) + 1);}
+      const rounds = [...counts].sort((a, b) => (a[0] || Infinity) - (b[0] || Infinity)).map(([key, value]) => ({label: key ? `${key}차` : "미지정", value}));
+      barChart("round-chart", rounds, "회차별 수집 기록");
+      barChart("time-chart", timeline(filtered), "시간대별 수집량");
+      preview(selected);
+    }
   }
 
   let publisherTimer;
@@ -396,7 +473,7 @@
     setLoading(false);
     $("data-file").focus();
   }
-  $("clear-file").addEventListener("click", () => {saveWorkspace(); closeWorkspace();});
+  $("clear-file").addEventListener("click", () => {saveWorkspace(true); closeWorkspace();});
   $("delete-cache").addEventListener("click", async () => {
     const revision = ++state.cacheRevision;
     const sequence = state.sequence;

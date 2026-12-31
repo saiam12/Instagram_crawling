@@ -14,15 +14,16 @@ import threading
 import time
 import uuid
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from state import BASE, COLLECTORS, Snapshot, now, owner_info, process_info, project_korean, read_json, tail, timestamp, write_json
+from state import BASE, COLLECTORS, Snapshot, now, owner_info, process_info, project_korean, read_json, signature, tail, timestamp, write_json
 from classification import korean_selection, matches_korean
-from src.reels.korean_classification import save_korean_override
+from src.reels.korean_classification import materialize_korean_overrides, save_korean_override
 
 RUNTIME = BASE.parent / "runtime" / "monitor"
 TOKEN = secrets.token_urlsafe(32)
@@ -86,11 +87,20 @@ def settings(payload: dict) -> dict:
 class Monitor:
     def __init__(self, root: Path):
         self.snapshot = Snapshot(root)
-        self.recommendations = Recommendations()
+        self.recommendations = Recommendations(data_root=root, jobs_dir=RUNTIME / "recommendations")
         self.lock = threading.RLock()
+        self.sample_lock = threading.Lock()
         self.details = {}
+        self.jobs_snapshot = []
+        self._terminal_jobs: dict[Path, tuple[tuple, dict]] = {}
+        self._pending_korean_exports: set[Path] = set()
+        self._korean_export_worker_active = False
         self.last_error = ""
         self.updated_at = ""
+        self.revision = 0
+        self.events_revision = 0
+        self._last_revision_fingerprint = None
+        self._last_events_fingerprint = None
         self.previous = {}
         self.events = deque(maxlen=1000)
         self.environment_cache = (0.0, {})
@@ -107,45 +117,105 @@ class Monitor:
         event = {"id": uuid.uuid4().hex, "at": now(), "event": title, "message": message,
                  "source": source, "tone": tone, "dataset": dataset}
         self.events.append(event)
-        with (RUNTIME / "events.jsonl").open("a", encoding="utf-8") as stream:
+        self.events_revision = getattr(self, "events_revision", 0) + 1
+        events_path = RUNTIME / "events.jsonl"
+        try:
+            if events_path.is_file() and events_path.stat().st_size > 2 * 1024 * 1024:
+                os.replace(events_path, RUNTIME / "events.jsonl.1")
+        except OSError:
+            pass
+        with events_path.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(event, ensure_ascii=False) + "\n")
 
     def jobs(self) -> list[dict]:
         result = []
-        for path in (RUNTIME / "runs").glob("*.json"):
+        terminal_cache = getattr(self, "_terminal_jobs", None)
+        if terminal_cache is None:
+            terminal_cache = {}
+            self._terminal_jobs = terminal_cache
+        runs_dir = RUNTIME / "runs"
+        if not runs_dir.is_dir():
+            return []
+        for path in runs_dir.glob("*.json"):
+            file_sig = signature(path)
+            cached = terminal_cache.get(path)
+            if cached and cached[0] == file_sig:
+                result.append(dict(cached[1]))
+                continue
             job = read_json(path)
             if not job.get("id"):
                 continue
             if not job.get("pid"):
                 job["pid"] = read_json(path.with_suffix(".launch")).get("pid", 0)
-            info = process_info(job.get("pid"), job.get("started_at", ""))
+            info = owner_info({"pid": job.get("pid"), "started_at": job.get("started_at", "")})
             job["alive"] = info["alive"]
             if job.get("state") in {"queued", "starting", "running"} and path.with_suffix(".stop").exists():
                 job["state"] = "stopping"
-            if job.get("state") in {"queued", "starting", "running", "stopping"} and info["alive"] is False:
-                job["state"] = "exit_unknown"
+            if job.get("state") in {"queued", "starting", "running", "stopping"}:
+                if job.get("pid") and info["alive"] is not True:
+                    job["state"] = "exit_unknown"
+                elif not job.get("pid") and job.get("created_at") and (time.time() - timestamp(job["created_at"]) > 60):
+                    job["state"] = "exit_unknown"
             job["output"] = "\n".join(tail(path.with_suffix(".log"), 16000)[-30:])
+            if job.get("state") in {"completed", "failed", "stopped", "exit_unknown"}:
+                terminal_cache[path] = (file_sig, dict(job))
             result.append(job)
         return sorted(result, key=lambda job: job.get("created_at", ""), reverse=True)
 
     def sample(self):
-        with self.lock:
+        sample_guard = getattr(self, "sample_lock", None)
+        if sample_guard is None:
+            sample_guard = threading.Lock()
+            self.sample_lock = sample_guard
+        with sample_guard:
             jobs = self.jobs()
             details = {}
             for dataset in self.snapshot.datasets(jobs):
-                detail = self.snapshot.detail(dataset)
-                details[dataset["id"]] = detail
-                for source in ("web", "android"):
-                    state = detail[source]
-                    key = (dataset["id"], source)
-                    stamp = (state["label"], state["process"]["pid"], state["process"]["alive"])
-                    if self.previous.get(key) != stamp:
-                        message = f"{detail['label']} · {state['label']} · PID {state['process']['pid'] or '확인 불가'}"
-                        self.event("상태 감지", message, source, state["tone"], dataset["id"])
-                        self.previous[key] = stamp
-            self.details = details
-            self.updated_at = now()
-            self.last_error = ""
+                details[dataset["id"]] = self.snapshot.detail(dataset)
+            with self.lock:
+                for dataset_id, detail in details.items():
+                    for source in ("web", "android"):
+                        state = detail[source]
+                        key = (dataset_id, source)
+                        stamp = (state["label"], state["process"]["pid"], state["process"]["alive"])
+                        if self.previous.get(key) != stamp:
+                            message = f"{detail['label']} · {state['label']} · PID {state['process']['pid'] or '확인 불가'}"
+                            self.event("상태 감지", message, source, state["tone"], dataset_id)
+                            self.previous[key] = stamp
+                self.details = details
+                self.jobs_snapshot = jobs
+                self.updated_at = now()
+                self.last_error = ""
+                data_fingerprint = (
+                    tuple(
+                        (
+                            ds_id,
+                            det.get("_stamp"),
+                            det.get("warning"),
+                            (det.get("summary") or {}).get("snapshots"),
+                            tuple(sorted(((det.get("summary") or {}).get("queue") or {}).items())),
+                            (det.get("web") or {}).get("label"),
+                            (det.get("android") or {}).get("label"),
+                            (det.get("android") or {}).get("processed"),
+                        )
+                        for ds_id, det in sorted(details.items())
+                    ),
+                    tuple((j.get("id"), j.get("state"), j.get("alive"), j.get("exit_code")) for j in jobs[:15]),
+                    self.last_error,
+                )
+                if data_fingerprint != getattr(self, "_last_revision_fingerprint", None):
+                    self._last_revision_fingerprint = data_fingerprint
+                    self.revision = getattr(self, "revision", 0) + 1
+                events_fingerprint = (
+                    self.events[-1]["id"] if self.events else "",
+                    tuple(
+                        (ds_id, det["logs"][0]["id"] if det.get("logs") else "", len(det.get("logs") or ()))
+                        for ds_id, det in sorted(details.items())
+                    ),
+                )
+                if events_fingerprint != getattr(self, "_last_events_fingerprint", None):
+                    self._last_events_fingerprint = events_fingerprint
+                    self.events_revision = getattr(self, "events_revision", 0) + 1
         self.ensure_android_diagnostics()
 
     def ensure_android_diagnostics(self):
@@ -166,14 +236,21 @@ class Monitor:
             if session.is_relative_to(root.resolve()) and (session / "stop.request").exists():
                 return  # An explicit recorder stop remains in effect.
         info = process_info(current.get("pid"), current.get("process_started_at", ""))
-        if current.get("pid") and info["alive"] is not False:
+        if current.get("pid") and info["alive"] is True:
             return
         executable = shutil.which("pwsh.exe") or shutil.which("powershell.exe")
         if not executable:
             return
         root.mkdir(parents=True, exist_ok=True)
-        launch_id = uuid.uuid4().hex
-        with (root / f"monitor-{launch_id}.out.log").open("ab") as stdout, (root / f"monitor-{launch_id}.err.log").open("ab") as stderr:
+        out_log = root / "monitor-watch.out.log"
+        err_log = root / "monitor-watch.err.log"
+        for log_file in (out_log, err_log):
+            try:
+                if log_file.is_file() and log_file.stat().st_size > 2 * 1024 * 1024:
+                    os.replace(log_file, log_file.with_suffix(".log.1"))
+            except OSError:
+                pass
+        with out_log.open("ab") as stdout, err_log.open("ab") as stderr:
             child = subprocess.Popen([
                 executable, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File",
                 str(COLLECTORS / "scripts" / "diagnostics" / "watch-android-diagnostics.ps1"),
@@ -198,14 +275,56 @@ class Monitor:
             raise ValueError("수집기 또는 Refresh 탭을 선택하세요.")
         with self.lock:
             datasets = [project_korean(detail, korean) for detail in self.details.values() if detail.get('source', 'collector') == source]
+            jobs = getattr(self, "jobs_snapshot", None)
+        if jobs is None:
             jobs = self.jobs()
-            busy = any(detail["web"]["process"]["alive"] is not False and detail["web"]["process"]["pid"] for detail in self.details.values())
-            busy = busy or any(job.get("kind") == "collector" and job.get("state") in {"queued", "starting", "running", "stopping"} and job["alive"] is not False for job in jobs)
-            return {"updated_at": self.updated_at, "server_time": now(), "datasets": datasets, "jobs": jobs[:15], "korean": korean,
+        with self.lock:
+            busy = any(
+                detail.get("source", "collector") == "collector"
+                and detail["web"]["process"]["alive"] is True
+                and detail["web"]["process"]["pid"]
+                for detail in self.details.values()
+            )
+            busy = busy or any(
+                job.get("kind") == "collector"
+                and job.get("state") in {"queued", "starting", "running", "stopping"}
+                and (job["alive"] is True or (job.get("state") == "queued" and not job.get("pid")))
+                for job in jobs
+            )
+            return {"updated_at": self.updated_at, "server_time": now(), "revision": getattr(self, "revision", 0),
+                    "events_revision": getattr(self, "events_revision", 0), "datasets": datasets, "jobs": jobs[:15], "korean": korean,
                     "error": self.last_error, "collector_busy": bool(busy), "data_dir": str(self.snapshot.root.relative_to(COLLECTORS))}
 
     def recommendation_search(self, payload):
         return self.recommendations.search(payload)
+
+    def _schedule_korean_export(self, dataset_path: Path) -> None:
+        with self.lock:
+            pending = getattr(self, "_pending_korean_exports", None)
+            if pending is None:
+                pending = set()
+                self._pending_korean_exports = pending
+            pending.add(dataset_path)
+            if getattr(self, "_korean_export_worker_active", False):
+                return
+            self._korean_export_worker_active = True
+
+        def drain_exports():
+            while not self.stop.is_set():
+                with self.lock:
+                    if not self._pending_korean_exports:
+                        self._korean_export_worker_active = False
+                        return
+                    target = self._pending_korean_exports.pop()
+                try:
+                    materialize_korean_overrides(target)
+                except (OSError, ValueError, RuntimeError):
+                    pass
+            with self.lock:
+                self._korean_export_worker_active = False
+
+        self._korean_export_thread = threading.Thread(target=drain_exports, name="korean-override-exporter", daemon=True)
+        self._korean_export_thread.start()
 
     def set_korean(self, payload):
         value = payload.get("korean")
@@ -218,20 +337,22 @@ class Monitor:
         code = identity(reel_url)
         if not code:
             raise ValueError("저장된 Instagram 릴스 주소를 확인하세요.")
+        jobs = getattr(self, "jobs_snapshot", None) or self.jobs()
         with self.lock:
-            dataset = next((item for item in self.snapshot.datasets(self.jobs()) if item["id"] == payload.get("dataset")), None)
+            dataset = next((item for item in self.snapshot.datasets(jobs) if item["id"] == payload.get("dataset")), None)
             if dataset is None or not dataset["path"].resolve().is_relative_to(COLLECTORS.resolve()):
                 raise ValueError("기존 데이터셋을 선택한 뒤 다시 저장하세요.")
             rows, warning = self.snapshot.rows(dataset)
-            if warning:
+            if warning and not rows:
                 raise ValueError("데이터 파일을 읽는 중입니다. 잠시 후 다시 저장하세요.")
             if not any(identity(row.get("url")) == code for row in rows):
                 raise ValueError("선택한 데이터셋에 저장된 릴스만 수정할 수 있습니다.")
-        result = save_korean_override(dataset["path"], reel_url, value)
+        result = save_korean_override(dataset["path"], reel_url, value, materialize=False)
         with self.lock:
             self.snapshot.cache.pop(dataset["id"], None)
-            self.sample()
-            return {**result, "korean": value, "korean_source": "manual", "message": "릴스 구분을 저장했습니다. 모든 수집 회차에 적용됩니다."}
+        self.sample()
+        self._schedule_korean_export(dataset["path"])
+        return {**result, "korean": value, "korean_source": "manual", "message": "릴스 구분을 저장했습니다. 모든 수집 회차에 적용됩니다."}
 
     def environment(self, force=False):
         with self.lock:
@@ -262,11 +383,11 @@ class Monitor:
     def start(self, payload: dict, kind: str):
         config = settings(payload if kind == "collector" else {"avd": payload.get("avd", ""), "device": payload.get("device", ""),
                                                               "data_dir": str(self.snapshot.root)})
+        self.sample()
         with self.lock:
-            self.sample()
             if kind == "collector" and self.overview()["collector_busy"]:
                 raise ValueError("이미 실행 중인 수집기가 있습니다. 같은 브라우저 프로필의 중복 실행을 막았습니다.")
-            if kind == "android" and any(job.get("kind") == "android" and job.get("alive") is not False and job.get("state") in {"queued", "starting", "running"} for job in self.jobs()):
+            if kind == "android" and any(job.get("kind") == "android" and (job.get("alive") is True or (job.get("state") == "queued" and not job.get("pid"))) and job.get("state") in {"queued", "starting", "running"} for job in self.jobs()):
                 raise ValueError("Android 준비 작업이 이미 실행 중입니다.")
             if kind == "android" or config["mode"] == "hybrid":
                 environment = self.environment(force=True)
@@ -309,6 +430,8 @@ class Monitor:
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+
     def allowed_host(self):
         return self.headers.get("Host", "") in {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
 
@@ -319,6 +442,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(body)
@@ -328,6 +452,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send({"error": "이 PC의 localhost 주소로 접속하세요."}, 403)
             return
         parsed = urlparse(self.path)
+        headers = getattr(self, "headers", None) or {}
+        sec_fetch_site = headers.get("Sec-Fetch-Site", "")
+        if parsed.path.startswith("/api/") and sec_fetch_site and sec_fetch_site not in {"same-origin", "none"}:
+            self.send({"error": "외부 사이트에서의 API 접근이 차단됐습니다."}, 403)
+            return
         query = parse_qs(parsed.query)
         try:
             if parsed.path == "/api/health":
@@ -373,7 +502,12 @@ class Handler(BaseHTTPRequestHandler):
                         if not chunk: break
                         self.wfile.write(chunk); remaining -= len(chunk)
             elif parsed.path == "/api/analysis":
-                self.send(comparison_snapshot(BASE.parents[1] / COHORT_SOURCE) if query.get("comparison") == ["1"] else read_analysis(DATASET_FILE))
+                if query.get("comparison") == ["1"]:
+                    self.send(comparison_snapshot(BASE.parents[1] / COHORT_SOURCE))
+                else:
+                    custom_analysis = self.server.monitor.snapshot.root / "reel_analysis.json"
+                    target_analysis = custom_analysis if custom_analysis.is_file() else DATASET_FILE
+                    self.send(read_analysis(target_analysis))
             elif parsed.path == "/api/recommendation/job":
                 query = parse_qs(parsed.query)
                 self.send(self.server.monitor.recommendations.job(query.get("id", [""])[0]))
@@ -397,18 +531,26 @@ class Handler(BaseHTTPRequestHandler):
                     category = query.get("filter", ["all"])[0]
                     size = int(number(query.get("size", [20])[0], "페이지 크기", 10, 100))
                     korean = korean_selection(query.get("korean", ["all"])[0])
-                    rows = [row for row in selected["rows"] if matches_korean(row, korean)]
+                    all_rows = selected["rows"]
+                    all_ts = selected.get("_row_ts")
+                    all_search = selected.get("_row_search")
+                    has_meta = isinstance(all_ts, list) and len(all_ts) == len(all_rows) and isinstance(all_search, list) and len(all_search) == len(all_rows)
+                    indices = [idx for idx, row in enumerate(all_rows) if matches_korean(row, korean)]
                     collection_round = query.get("round", ["all"])[0]
                     if collection_round != "all":
                         if collection_round != "unknown" and (not collection_round.isdecimal() or int(collection_round) < 1):
                             raise ValueError("수집 회차를 확인하세요.")
+                        target_round = None if collection_round == "unknown" else int(collection_round)
                         def matches_round(row):
                             value = str(row.get("collection_number") or "").strip()
-                            number = int(value) if value.isdecimal() and int(value) > 0 else None
-                            return number is None if collection_round == "unknown" else number == int(collection_round)
-                        rows = [row for row in rows if matches_round(row)]
+                            num = int(value) if value.isdecimal() and int(value) > 0 else None
+                            return num is None if target_round is None else num == target_round
+                        indices = [idx for idx in indices if matches_round(all_rows[idx])]
                     if text:
-                        rows = [row for row in rows if text in " ".join(str(row.get(key, "")) for key in ("username", "title", "hashtags", "url")).casefold()]
+                        if has_meta:
+                            indices = [idx for idx in indices if text in all_search[idx]]
+                        else:
+                            indices = [idx for idx in indices if text in " ".join(str(all_rows[idx].get(key, "")) for key in ("username", "title", "hashtags", "url")).casefold()]
                     date_from = query.get("date_from", [""])[0]
                     date_to = query.get("date_to", [""])[0]
                     if date_from or date_to:
@@ -419,9 +561,13 @@ class Handler(BaseHTTPRequestHandler):
                             raise ValueError("수집 날짜를 확인하세요.") from None
                         if start is not None and end is not None and start >= end:
                             raise ValueError("종료일은 시작일과 같거나 이후여야 합니다.")
-                        rows = [row for row in rows if (collected := timestamp(row.get("collected_at")))
-                                and (start is None or start <= collected)
-                                and (end is None or collected < end)]
+                        indices = [
+                            idx for idx in indices
+                            if (collected := (all_ts[idx] if has_meta else timestamp(all_rows[idx].get("collected_at"))))
+                            and (start is None or start <= collected)
+                            and (end is None or collected < end)
+                        ]
+                    rows = [all_rows[idx] for idx in indices]
                     metric_fields = ("view_count", "like_count", "comment_count", "share_count", "repost_count", "saved_count")
                     missing_counts = {field: sum(row.get(field) in (None, "") for row in rows) for field in metric_fields}
                     if category in {"available", "missing"}:
@@ -448,7 +594,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send({"error": "페이지를 찾을 수 없습니다."}, 404)
         except (BrokenPipeError, ConnectionResetError):
             pass
-        except (ValueError, OSError) as error:
+        except (ValueError, OSError, KeyError, TypeError) as error:
             self.send({"error": str(error)}, 400)
 
     def do_POST(self):
@@ -517,6 +663,21 @@ class Handler(BaseHTTPRequestHandler):
             super().log_message(format, *args)
 
 
+class BoundedThreadingHTTPServer(ThreadingHTTPServer):
+    def __init__(self, server_address, RequestHandlerClass, max_workers: int = 16):
+        super().__init__(server_address, RequestHandlerClass)
+        self._pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="monitor-http")
+
+    def process_request(self, request, client_address):
+        self._pool.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            self._pool.shutdown(wait=False, cancel_futures=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", type=int, default=8765)
@@ -525,10 +686,13 @@ def main():
     if not 1024 <= options.port <= 65535:
         parser.error("Port must be between 1024 and 65535")
     monitor = Monitor(data_root(options.data_dir))
-    server = ThreadingHTTPServer(("127.0.0.1", options.port), Handler)
+    server = BoundedThreadingHTTPServer(("127.0.0.1", options.port), Handler)
     server.daemon_threads = True
     server.monitor = monitor
-    write_json(RUNTIME / "server.json", {"pid": os.getpid(), "started_at": now(), "port": options.port})
+    server_record = {"pid": os.getpid(), "started_at": now(), "port": options.port}
+    write_json(RUNTIME / f"server-{options.port}.json", server_record)
+    if options.port == 8765 or not (RUNTIME / "server.json").is_file():
+        write_json(RUNTIME / "server.json", server_record)
     monitor.sample()
     threading.Thread(target=monitor.loop, daemon=True).start()
     print(f"Collector monitor: http://127.0.0.1:{options.port}", flush=True)

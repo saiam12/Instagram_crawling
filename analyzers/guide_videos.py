@@ -4,8 +4,11 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import get_args
@@ -16,15 +19,20 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 from mannequin import draw_mannequin, draw_solid_object
-from camera_guide import draw_camera_guide
-from scene_directions import BODY_YAW, CAMERA_PITCH, AIM_HEIGHT, GazeDirection, ConfidenceLevel, actor_yaw, camera_pitch
-from pool import SheetsKeyPool
-from pool.local import GUIDE_AGENT
+from camera_guide import actor_position, camera_geometry, draw_camera_guide, project_capture, zoom_factor
+from scene_directions import BODY_YAW, CAMERA_PITCH, AIM_HEIGHT, GazeDirection, ConfidenceLevel, actor_yaw
+from pool import KeyPoolExhaustedError, SheetsKeyPool
+from pool.local import GUIDE_AGENT, GeminiKeyPool
 
 OUTPUT = Path(__file__).resolve().parent / 'output' / 'guides'
 FRAMING_EVIDENCE = Path(__file__).with_name('reference_framing.json')
 WIDTH, HEIGHT, FPS = 540, 960, 10
 _POOL_IO = threading.RLock()
+_RETRY_HTTP = {429, 500, 502, 503}
+
+
+class InvalidGuidePlan(ValueError):
+    """Antigravity finished without a usable shooting plan."""
 
 
 class VideoPool(SheetsKeyPool):
@@ -133,11 +141,14 @@ def apply_reference_framing(motion, references, brief=None):
         framing['layout_type']=original.get('layout_type','other')
         description=original.get('visual_description','')
         framing['subject_kind']='basket' if framing['layout_type']=='product_shot' and '바구니' in description else 'tag' if framing['layout_type']=='product_shot' and '태그' in description else 'person'
-        if camera.get('composition') in ('left','right','center'):
+        if scene['actors'] and camera.get('composition') in ('left','right','center'):
             center={'left':.3,'right':.7,'center':.5}[camera['composition']]
+            starts=[actor['x'] for actor in scene['actors']]
+            delta=center-sum(starts)/len(starts)
+            delta=max(.1-min(starts),min(.9-max(starts),delta))
             for actor in scene['actors']:
-                delta=center-actor['x']
-                actor['x']=center; actor['end_x']=max(.1,min(.9,actor['end_x']+delta))
+                actor['x']+=delta
+                actor['end_x']=max(.1,min(.9,actor['end_x']+delta))
         observed = original.get('camera_frame') or {}
         if observed.get('aspect') in ('portrait','square','landscape'):
             framing['aspect']=observed['aspect']
@@ -177,8 +188,10 @@ def apply_reference_framing(motion, references, brief=None):
             if source_pose.get('gaze_direction') in get_args(GazeDirection):
                 actor['gaze_direction']=source_pose['gaze_direction']
             if isinstance(source_pose.get('gaze_target'),str): actor['gaze_target']=source_pose['gaze_target']
-        if hide_face and 'body_crop' in framing:
-            framing['body_crop'][0]=max(.18,framing['body_crop'][0])
+        if hide_face:
+            framing['hide_face']=True
+            if 'body_crop' in framing:
+                framing['body_crop'][0]=max(.18,framing['body_crop'][0])
         if 'subject_count' in framing and framing['subject_kind']=='person' and scene['actors']:
             count=framing['subject_count']
             scene['actors']=[dict(scene['actors'][min(i,len(scene['actors'])-1)]) for i in range(count)]
@@ -322,7 +335,7 @@ def actor_pose(scene, actor, progress):
     elif gesture == 'hem_pull':
         left,right = (-.12-.10*pulse,.53),(.12+.10*pulse,.53)
     elif gesture == 'present':
-        left,right = (-.18-.06*pulse,.51-.13*pulse),(.18+.06*pulse,.51-.13*pulse)
+        left,right = (-.18+.06*pulse,.51-.13*pulse),(.18-.06*pulse,.51-.13*pulse)
     elif gesture == 'turn':
         turn = ease*math.pi
         right = (.18-.10*pulse,.51-.10*pulse)
@@ -332,7 +345,14 @@ def actor_pose(scene, actor, progress):
         left,right = (-.18,.51-.015*pulse),(.18,.51+.015*pulse)
     if scene.get('framing',{}).get('layout_type')=='mirror_selfie':
         left=(.035,.21)
-    return {'gesture':gesture,'left':left,'right':right,'turn':turn}
+    head_yaw=BODY_YAW.get(actor.get('head_direction'),actor.get('head_yaw_degrees'))
+    head_turn=0
+    if head_yaw is not None:
+        relative=math.remainder(head_yaw-actor_yaw(actor),360)
+        head_turn=math.radians(max(-70,min(70,relative)))
+    eye_shift={'화면 왼쪽':(-.004,0),'화면 오른쪽':(.004,0),'위쪽':(0,-.004),'아래쪽':(0,.004)}
+    return {'gesture':gesture,'left':left,'right':right,'turn':turn,
+        'head_turn':head_turn,'eye_shift':eye_shift.get(actor.get('gaze_direction'),(0,0))}
 
 
 def shot_frame(scene, progress):
@@ -343,51 +363,47 @@ def shot_frame(scene, progress):
     box = (round((WIDTH-width)/2),round(378-height/2),round((WIDTH+width)/2),round(378+height/2))
     top,bottom = {'full_body':(-.08,1.08),'medium_full':(0,.90),'upper_body':(-.03,.60),'torso':(.23,.55),'close_up':(.30,.49)}[framing['shot_size']]
     top,bottom = framing.get('body_crop',(top,bottom))
-    zoom = 1 + .25*progress if framing['movement']=='zoom_in' else 1.25-.25*progress if framing['movement']=='zoom_out' else 1
-    span = (bottom-top)/zoom
+    span = (bottom-top)/zoom_factor(framing['movement'],progress)
     return framing,box,(top+bottom-span)/2,span
 
 
-def draw_shot(image, scene, progress, font, frame_labels=True):
+def draw_shot(image, scene, progress, font, geometry=None):
     framing,box,top,span = shot_frame(scene,progress)
     w,h = box[2]-box[0],box[3]-box[1]
     crop = Image.new('RGB',(w,h),'#e7edf0'); pen = ImageDraw.Draw(crop)
-    # A quiet studio floor gives the figure a grounded spatial reference.
-    horizon=round(h*.72)
-    pen.rectangle((0,horizon,w,h),fill='#d2dde2')
-    pen.line((0,horizon,w,horizon),fill='#bdcdd5',width=2)
-    for floor_x in (-w,0,w,2*w):
-        pen.line((w*.5,horizon,floor_x,h),fill='#c3d1d8',width=1)
-    scale = h/span
-    # Fit shoulders and hands horizontally; the previous isotropic zoom clipped
-    # both arms and left only the rectangular centre of the torso in portrait shots.
-    horizontal_scale = min(scale,w*.88/.50)
-    if 'subject_width' in framing:
-        horizontal_scale = w*framing['subject_width']/.30
-        if framing['movement']=='zoom_in': horizontal_scale *= 1+.25*progress
-        elif framing['movement']=='zoom_out': horizontal_scale *= 1.25-.25*progress
-    scale = min(scale,horizontal_scale*1.6)
-    content_top = (h-span*scale)/2
     subject_kind=framing.get('subject_kind','person')
-    for actor in scene['actors'] if subject_kind=='person' else []:
-        x = (actor['x']+(actor['end_x']-actor['x'])*progress)*w
-        # Vertical blocking stays small enough to preserve the requested body crop.
-        y = (actor['y']+(actor['end_y']-actor['y'])*progress-.5)*h*.10
-        movement = framing['movement']
-        x += (progress-.5)*w*.2*(1 if movement=='pan_left' else -1 if movement=='pan_right' else 0)
-        pose = actor_pose(scene,actor,progress)
-        yaw = math.radians(actor_yaw(actor))+pose['turn']
-        pitch_value=camera_pitch(framing)
-        pitch = -math.radians(pitch_value) if pitch_value is not None else -.18 if framing['angle']=='high_angle' else .15 if framing['angle']=='low_angle' else 0
-        ground_y=content_top+y+(1.02-top)*scale
-        pen.ellipse((x-horizontal_scale*.19,ground_y-5,x+horizontal_scale*.22,ground_y+9),fill='#aebfc8')
-        draw_mannequin(pen,(x,content_top+y-top*scale),(horizontal_scale,scale),yaw,pitch,pose,progress,
-            mirror=framing.get('layout_type')=='mirror_selfie')
-    # Keep anatomical proportions in a narrow viewport, masking body parts
-    # outside the requested crop instead of stretching the torso to fill it.
-    if content_top > 0:
-        pen.rectangle((0,0,w,math.ceil(content_top)-1),fill='white')
-        pen.rectangle((0,math.floor(h-content_top),w,h),fill='white')
+    geometry=geometry or camera_geometry(framing,top,span,progress=progress)
+
+    def project(point):
+        x,y,depth=project_capture(geometry,point)
+        return x*w,y*h,depth
+
+    if subject_kind=='person':
+        # Project the studio and people through the same lens as the lower diagram.
+        right=geometry['stage_right']
+        toward=geometry['stage_forward']
+        def floor(x,z):
+            return project((.65+x*right[0]+z*toward[0],1.026,.1+x*right[2]+z*toward[2]))[:2]
+        near=.75 if framing['angle']!='overhead' else 1.3
+        pen.polygon([floor(x,z) for x,z in ((-2,-3),(2,-3),(2,near),(-2,near))],fill='#d9dfdc')
+        for x in (-1.5,-.75,0,.75,1.5):
+            pen.line((floor(x,-3),floor(x,near)),fill='#cbd3ce')
+        actors=sorted(scene['actors'],key=lambda actor: project(actor_position(geometry,actor,progress))[2])
+        for actor in actors:
+            position=actor_position(geometry,actor,progress)
+            pose=actor_pose(scene,actor,progress)
+            yaw=math.radians(actor_yaw(actor))+pose['turn']
+            world_yaw=yaw+geometry['bearing']
+            c,s=math.cos(world_yaw),math.sin(world_yaw)
+            def project_actor(point):
+                x,y,z=point
+                return project((position[0]+x*c+z*s,y,position[2]-x*s+z*c))
+            shadow=[project((position[0]+.16*math.cos(t*math.tau/16),1.026,
+                             position[2]+.095*math.sin(t*math.tau/16)))[:2] for t in range(16)]
+            pen.polygon(shadow,fill='#b9c3bd')
+            draw_mannequin(pen,(0,0),(1,1),yaw,-geometry['inclination'],pose,progress,
+                mirror=framing.get('layout_type')=='mirror_selfie',projector=project_actor,
+                hide_face=framing.get('hide_face',False))
     if subject_kind=='basket':
         # Product-down shot: hands lowering a garment into the checkout basket.
         pen.polygon([(w*.12,h*.51),(w*.88,h*.51),(w*.79,h*.88),(w*.21,h*.88)],fill='#dbe4ed',outline='#243747',width=3)
@@ -421,8 +437,6 @@ def draw_shot(image, scene, progress, font, frame_labels=True):
         draw_solid_object(pen,(x,y),65,'product')
         pen.text((max(4,x-35),y+37),product['label'],font=font,fill='#183042')
     image.paste(crop,box[:2])
-    if not frame_labels:
-        return
     draw = ImageDraw.Draw(image)
     if framing.get('letterbox'):
         if box[1]>148: draw.rectangle((27,148,513,box[1]-1),fill='#101010')
@@ -430,65 +444,45 @@ def draw_shot(image, scene, progress, font, frame_labels=True):
     draw.rectangle(box,outline='#117d88',width=2)
     for x,y,dx,dy in ((box[0]+7,box[1]+7,1,1),(box[2]-7,box[1]+7,-1,1),(box[0]+7,box[3]-7,1,-1),(box[2]-7,box[3]-7,-1,-1)):
         draw.line([(x,y+dy*15),(x,y),(x+dx*15,y)],fill='#117d88',width=3)
-    labels = {'full_body':'전신','medium_full':'무릎까지','upper_body':'상반신','torso':'목 아래–골반','close_up':'상의 디테일',
-              'eye_level':'정면 · 눈높이','high_angle':'위 → 아래','low_angle':'아래 → 위','side':'측면','overhead':'수직 하향'}
+    labels = {'full_body':'전신','medium_full':'무릎까지','upper_body':'상반신','torso':'목 아래–골반','close_up':'상의 디테일'}
     crop_label=labels[framing['shot_size']] if subject_kind=='person' else {'basket':'하향 상품 컷','tag':'상품 태그','sleeve':'소매·손 디테일','flat_lay':'의상 배치'}[subject_kind]
-    draw.text((35,155),'촬영 프레임 · '+crop_label,font=font,fill='#117d88')
-    draw.text((35,582),'카메라 ▷ '+labels[framing['angle']],font=font,fill='#117d88')
+    draw.text((35,151),'촬영 프레임 · '+crop_label,font=font,fill='#117d88')
 
 
-def draw_setup(image, scene, progress, font):
-    """Show off-camera blocking, with the source shot marked inside the stage."""
-    framing,_,top,span=shot_frame(scene,progress)
-    if framing.get('subject_kind','person')!='person':
-        draw_shot(image,scene,progress,font)
-        return
-    # This is a contextual diagram only; never rewrite the saved source framing.
-    context=dict(scene,framing=dict(framing,shot_size='full_body',aspect='portrait',
-        body_crop=[-.12,1.16],subject_width=.32,letterbox=False,movement='static'))
-    draw_shot(image,context,progress,font,frame_labels=False)
-    _,box,context_top,context_span=shot_frame(context,progress)
-    w,h=box[2]-box[0],box[3]-box[1]
-    horizontal=w*.32/.30
-    scale=min(h/context_span,horizontal*1.6)
-    offset=(h-context_span*scale)/2
-    ratio={'portrait':9/16,'square':1,'landscape':16/9}[framing['aspect']]
-    frame_h=min(span*scale,w*.94/ratio)
-    frame_w=frame_h*ratio
-    centre_y=box[1]+offset+(top+span/2-context_top)*scale
-    centre_x=(box[0]+box[2])/2
-    capture=(round(centre_x-frame_w/2),round(centre_y-frame_h/2),round(centre_x+frame_w/2),round(centre_y+frame_h/2))
-    # Dim outside the recorded picture while retaining the whole figure.
-    veil=Image.new('RGB',image.size,'#edf2f5')
-    stage=image.crop(box)
-    image.paste(Image.blend(stage,veil.crop(box),.42),box[:2])
-    image.paste(stage.crop((capture[0]-box[0],capture[1]-box[1],capture[2]-box[0],capture[3]-box[1])),capture[:2])
-    draw=ImageDraw.Draw(image)
-    draw.rectangle(capture,outline='#078491',width=3)
-    draw.rectangle((29,150,510,173),fill='white')
-    draw.rectangle((29,575,510,604),fill='white')
-    draw.text((35,151),'촬영 현장 · 흐린 부분은 화면 밖',font=font,fill='#117d88')
-    draw.text((35,579),'촬영 범위 · 객체 자세는 가이드 예시',font=font,fill='#117d88')
+@lru_cache(maxsize=1)
+def _load_guide_fonts():
+    font_path = Path('C:/Windows/Fonts/malgun.ttf') if os.name == 'nt' else Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
+    return (
+        ImageFont.truetype(str(font_path), 20),
+        ImageFont.truetype(str(font_path), 17),
+        ImageFont.truetype(str(font_path), 25),
+    )
 
 
 def render_video(plan, destination):
     """Render only validated geometry/text; never execute model-produced code."""
-    font_path = Path('C:/Windows/Fonts/malgun.ttf') if os.name == 'nt' else Path('/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf')
-    font = ImageFont.truetype(str(font_path),20)
-    small = ImageFont.truetype(str(font_path),17)
-    heading = ImageFont.truetype(str(font_path),25)
+    font, small, heading = _load_guide_fonts()
+    wrapped_cache: dict[tuple[str, int, int, int], tuple[str, ...]] = {}
+
     def text(draw, value, xy, width=470, lines=3, fill='#183042', face=font):
-        x,y = xy
-        current, rendered = '', []
-        for char in value:
-            if char == '\n' or draw.textlength(current+char,font=face) > width:
-                rendered.append(current); current = '' if char == '\n' else char
-            else:
-                current += char
-        if current:
-            rendered.append(current)
-        for line in rendered[:lines]:
-            draw.text((x,y),line,font=face,fill=fill); y += face.size + 8
+        x, y = xy
+        cache_key = (value, width, lines, id(face))
+        rendered = wrapped_cache.get(cache_key)
+        if rendered is None:
+            current, acc = '', []
+            for char in value:
+                if char == '\n' or draw.textlength(current + char, font=face) > width:
+                    acc.append(current)
+                    current = '' if char == '\n' else char
+                else:
+                    current += char
+            if current:
+                acc.append(current)
+            rendered = tuple(acc[:lines])
+            wrapped_cache[cache_key] = rendered
+        for line in rendered:
+            draw.text((x, y), line, font=face, fill=fill)
+            y += face.size + 8
         return y
     writer = imageio_ffmpeg.write_frames(str(destination),(WIDTH,HEIGHT),fps=FPS,codec='libx264',macro_block_size=2,
         ffmpeg_log_level='error',output_params=['-movflags','+faststart','-threads','1'])
@@ -503,18 +497,11 @@ def render_video(plan, destination):
             text(draw,plan['title'],(30,22),lines=2,face=heading)
             text(draw,f"SCENE {index:02d}   {time:.1f} / {plan['duration_seconds']}초",(30,103),face=small)
             draw.rounded_rectangle((25,146,515,610),radius=12,fill='white',outline='#8bb8be',width=2)
-            draw_setup(image,scene,progress,small)
-            elapsed = time-scene['start_second']
-            if index > 1 and elapsed < .25:
-                previous = Image.new('RGB',(WIDTH,HEIGHT),'#eef4f7')
-                previous_draw = ImageDraw.Draw(previous)
-                previous_draw.rounded_rectangle((25,146,515,610),radius=12,fill='white',outline='#8bb8be',width=2)
-                draw_setup(previous,plan['scenes'][index-2],1,small)
-                region=(25,146,515,610)
-                image.paste(Image.blend(previous.crop(region),image.crop(region),elapsed/.25),region[:2])
             framing,_,top,span=shot_frame(scene,progress)
+            geometry=camera_geometry(framing,top,span,progress=progress)
+            draw_shot(image,scene,progress,small,geometry)
             pose=[actor_pose(scene,actor,progress) for actor in scene['actors']]
-            draw_camera_guide(image,scene,progress,small,framing,top,span,pose)
+            draw_camera_guide(image,scene,progress,small,framing,top,span,pose,geometry)
             draw.rectangle((30,938,510,944),fill='#dbe4ed')
             draw.rectangle((30,938,30+480*time/plan['duration_seconds'],944),fill='#117d88')
             writer.send(image.tobytes())
@@ -524,9 +511,7 @@ def render_video(plan, destination):
         raise ValueError('video encoding failed')
 
 
-def render_response(output_text, status, variant, output_dir, identifier, references=None, brief=None):
-    if status not in ('completed','incomplete'):
-        raise ValueError('video plan incomplete')
+def validate_response(output_text, variant, references, brief):
     candidate = output_text.strip()
     if candidate.startswith('```json') and candidate.endswith('```'):
         candidate = candidate[7:-3].strip()
@@ -539,6 +524,18 @@ def render_response(output_text, status, variant, output_dir, identifier, refere
             raise ValueError('unknown source scene')
     if variant['mode']=='blend' and len(set(motion['reference_ids'])) < 2:
         raise ValueError('blend requires multiple references')
+    return motion
+
+
+def render_response(output_text, status, variant, output_dir, identifier, references=None, brief=None):
+    if status in ('failed','cancelled','expired'):
+        raise InvalidGuidePlan('Antigravity generation failed')
+    if status not in ('completed','incomplete'):
+        raise ValueError('Antigravity generation result is unconfirmed')
+    try:
+        motion=validate_response(output_text,variant,references,brief)
+    except ValueError as error:
+        raise InvalidGuidePlan('Antigravity returned an invalid guide plan') from error
     destination = output_dir/f'{identifier}.mp4'
     render_video(motion,destination)
     metadata = {'state':'completed','index':variant['index'],'mode':variant['mode'],'filename':destination.name,
@@ -591,31 +588,96 @@ def generate_one(variant, brief, plan, output_dir, reservation=None):
                 (output_dir/f'{identifier}.video-error.json').write_text(diagnostic,encoding='utf-8')
             except (ValueError,OSError):
                 pass
-            if error.code in (429,500,502,503,504):
-                pool.mark_cooldown(combo,60)
+            if error.code == 429:
+                body_text = getattr(failure.response, 'text', '') or str(failure)
+                mark_quota = getattr(pool, 'mark_quota_error', None)
+                if callable(mark_quota):
+                    mark_quota(combo, RuntimeError(body_text))
+                else:
+                    pool.mark_cooldown(combo, 60)
+            elif error.code in _RETRY_HTTP or error.code == 504:
+                pool.mark_cooldown(combo, 60)
         raise
     finally:
         pool.finish(combo,response=response,error=error)
 
 
+_GUIDE_STEM_RE = re.compile(r'^([a-f0-9]{32})\.(?:mp4|video\.json|video-response\.json|video-error\.json)$')
+
+
+def prune_old_guide_files(
+    output_dir=OUTPUT,
+    *,
+    keep_recent_sets: int = 60,
+    min_age_seconds: float = 14 * 86400,
+) -> int:
+    """Prune old generated guide video sets while keeping recent and active files intact."""
+    folder = Path(output_dir)
+    if not folder.is_dir():
+        return 0
+    by_stem: dict[str, list[tuple[float, Path]]] = {}
+    try:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if not entry.is_file():
+                    continue
+                match = _GUIDE_STEM_RE.match(entry.name)
+                if not match:
+                    continue
+                try:
+                    mtime = entry.stat().st_mtime
+                except OSError:
+                    continue
+                by_stem.setdefault(match.group(1), []).append((mtime, Path(entry.path)))
+    except OSError:
+        return 0
+    if len(by_stem) <= max(0, keep_recent_sets):
+        return 0
+    ranked = sorted(by_stem.items(), key=lambda item: max(m for m, _ in item[1]), reverse=True)
+    cutoff = time.time() - max(0.0, float(min_age_seconds))
+    pruned = 0
+    for _stem, files in ranked[max(0, keep_recent_sets):]:
+        newest_mtime = max(m for m, _ in files)
+        if newest_mtime >= cutoff:
+            continue
+        for _m, file_path in files:
+            try:
+                file_path.unlink(missing_ok=True)
+                pruned += 1
+            except OSError:
+                pass
+    return pruned
+
+
 def generate_videos(plan, brief, references, output_dir=OUTPUT):
     output_dir = Path(output_dir); output_dir.mkdir(parents=True,exist_ok=True)
+    prune_old_guide_files(output_dir)
     jobs = variants(references)
-    reservations = {}
-    for variant in jobs:
-        try:
-            pool = VideoPool(models=[GUIDE_AGENT])
-            reservations[variant['index']] = (pool,pool.acquire_blocking(max_wait_sec=0))
-        except Exception:
-            pass
+
     def task(variant):
-        try:
-            if variant['index'] not in reservations:
-                raise ValueError('video reservation unavailable')
-            return generate_one(variant,brief,plan,output_dir,reservation=reservations[variant['index']])
-        except Exception:
-            return {'state':'failed','index':variant['index'],'mode':variant['mode'],
-                    'message':'이 가이드 영상을 생성하지 못했습니다. 시트 한도·연결 상태를 확인하세요. 자동 재전송하지 않았습니다.'}
+        failure = {'state':'failed','index':variant['index'],'mode':variant['mode']}
+        for attempt in range(2):
+            try:
+                mode_name = os.getenv('GEMINI_POOL_MODE', 'sheets').strip().lower()
+                pool = GeminiKeyPool(models=[GUIDE_AGENT]) if mode_name == 'local' else VideoPool(models=[GUIDE_AGENT])
+                combo = pool.acquire_blocking(max_wait_sec=65 if attempt else 0)
+                return generate_one(variant,brief,plan,output_dir,reservation=(pool,combo))
+            except Exception as error:
+                status = error.response.status_code if isinstance(error,requests.HTTPError) and error.response is not None else None
+                retryable = isinstance(error,(InvalidGuidePlan,KeyPoolExhaustedError,requests.ConnectTimeout)) or status in _RETRY_HTTP
+                if retryable and not attempt:
+                    time.sleep(3)
+                    continue
+                if isinstance(error,KeyPoolExhaustedError):
+                    message = '공용 시트에서 사용 가능한 Antigravity 키를 예약하지 못했습니다.'
+                elif not retryable and (isinstance(error,requests.ConnectionError) or isinstance(error,requests.ReadTimeout) or status==504):
+                    message = 'Antigravity 요청의 처리 결과를 확인하지 못했습니다.'
+                elif retryable:
+                    message = '한 번 더 시도했지만 이 가이드 영상을 생성하지 못했습니다.'
+                else:
+                    message = '가이드 영상 생성에 실패했습니다. Antigravity 설정과 영상 변환 환경을 확인하세요.'
+                return {**failure,'message':message}
+
     with ThreadPoolExecutor(max_workers=6,thread_name_prefix='guide-video') as executor:
         videos = list(executor.map(task,jobs))
     completed = sum(v['state']=='completed' for v in videos)

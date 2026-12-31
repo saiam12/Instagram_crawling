@@ -166,6 +166,7 @@ def write_long_output_bundle(
     *,
     xlsx_layout: str = "columns",
     output_dir: Path | None = None,
+    include_count_history: bool = True,
 ) -> dict[str, Path]:
     del xlsx_layout  # Kept as a compatibility argument for older launch scripts.
     destination = output_dir or (
@@ -202,7 +203,8 @@ def write_long_output_bundle(
             project_rows=False,
         ),
     }
-    write_count_history_xlsx(destination, public_source_rows)
+    if include_count_history:
+        write_count_history_xlsx(destination, public_source_rows)
     from src.exporters.instagram_collector import sync_combined_xlsx
 
     sync_combined_xlsx(destination)
@@ -465,14 +467,20 @@ def long_collected_record_cooldown(
     return None
 
 
+def _canonical_store_url(value: Any) -> str:
+    normalized = normalize_reel_url(value)
+    return normalized["url"] if normalized else str(value or "")
+
+
 def integrate_long_collected_record(
     rows: list[dict[str, Any]],
     record: dict[str, Any],
     *,
     enforce_cooldown: bool = True,
+    matching_rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    matching = [row for row in rows if row.get("url") == record.get("url")]
-    cooldown = long_collected_record_cooldown(rows, record) if enforce_cooldown else None
+    matching = matching_rows if matching_rows is not None else [row for row in rows if row.get("url") == record.get("url")]
+    cooldown = long_collected_record_cooldown(matching, record) if enforce_cooldown else None
     if cooldown:
         return cooldown
     previous = max(
@@ -526,12 +534,44 @@ class LongReelStore:
         self.xlsx_layout = xlsx_layout
         self.disable_recollect_cooldown = disable_recollect_cooldown
         self.fields = list(ROW_COLLECTION_FIELDS)
-        self.rows: list[dict[str, Any]] = []
+        self._rows: list[dict[str, Any]] = []
+        self.rows_by_url: dict[str, list[dict[str, Any]]] = {}
+        self.rows_by_canonical_url: dict[str, list[int]] = {}
+        self.known_urls: set[str] = set()
         self.journal_path = Path(f"{csv_path}.pending.jsonl")
         self.dirty = False
         self.pending_record_count = 0
         self.lock = asyncio.Lock()
         self.android_overrides: dict[tuple[str, str], set[str]] = {}
+
+    @property
+    def rows(self) -> list[dict[str, Any]]:
+        return self._rows
+
+    @rows.setter
+    def rows(self, value: list[dict[str, Any]]) -> None:
+        self._rows = list(value)
+        self._rebuild_url_index()
+
+    def _index_row(self, index: int, row: dict[str, Any]) -> None:
+        raw_url = str(row.get("url", "") or "")
+        canonical = _canonical_store_url(raw_url)
+        if raw_url:
+            self.rows_by_url.setdefault(raw_url, []).append(row)
+        if canonical:
+            self.known_urls.add(canonical)
+            self.rows_by_canonical_url.setdefault(canonical, []).append(index)
+
+    def _rebuild_url_index(self) -> None:
+        self.rows_by_url = {}
+        self.rows_by_canonical_url = {}
+        self.known_urls = set()
+        for index, row in enumerate(self._rows):
+            self._index_row(index, row)
+
+    def has_url(self, url: Any) -> bool:
+        canonical = _canonical_store_url(url)
+        return bool(canonical and canonical in self.known_urls)
 
     @classmethod
     async def create(
@@ -619,7 +659,14 @@ class LongReelStore:
                 key = (str(record["url"]), str(record["collected_at"]))
                 if key in snapshots:
                     continue
-                integrate_long_collected_record(self.rows, record, enforce_cooldown=False)
+                raw_url = str(record["url"])
+                integrate_long_collected_record(
+                    self._rows,
+                    record,
+                    enforce_cooldown=False,
+                    matching_rows=self.rows_by_url.get(raw_url, []),
+                )
+                self._index_row(len(self._rows) - 1, self._rows[-1])
                 snapshots.add(key)
                 recovered += 1
             except (ValueError, TypeError, json.JSONDecodeError):
@@ -639,14 +686,22 @@ class LongReelStore:
 
     async def append(self, record: dict[str, Any]) -> dict[str, Any]:
         async with self.lock:
-            cooldown = None if self.disable_recollect_cooldown else long_collected_record_cooldown(self.rows, record)
+            raw_url = str(record.get("url", "") or "")
+            matching = self.rows_by_url.get(raw_url, [])
+            cooldown = None if self.disable_recollect_cooldown else long_collected_record_cooldown(matching, record)
             if cooldown:
                 return cooldown
             self.journal_path.parent.mkdir(parents=True, exist_ok=True)
             with self.journal_path.open("a", encoding="utf-8", newline="\n") as file:
                 file.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n")
                 file.flush()
-            result = integrate_long_collected_record(self.rows, record, enforce_cooldown=False)
+            result = integrate_long_collected_record(
+                self._rows,
+                record,
+                enforce_cooldown=False,
+                matching_rows=matching,
+            )
+            self._index_row(len(self._rows) - 1, self._rows[-1])
             self.dirty = True
             self.pending_record_count += 1
             if self.pending_record_count >= self.flush_record_count:
@@ -665,8 +720,15 @@ class LongReelStore:
         """
         target_url = str(record.get("url", ""))
         target_collected_at = str(record.get("collected_at", ""))
+        canonical = _canonical_store_url(target_url)
         async with self.lock:
-            for row in reversed(self.rows):
+            candidate_indices = self.rows_by_canonical_url.get(canonical)
+            if candidate_indices is None:
+                candidate_indices = list(range(len(self._rows)))
+            for row_index in reversed(candidate_indices):
+                if row_index >= len(self._rows):
+                    continue
+                row = self._rows[row_index]
                 if str(row.get("url", "")) != target_url or str(row.get("collected_at", "")) != target_collected_at:
                     continue
                 key = (target_url, target_collected_at)
@@ -687,7 +749,23 @@ class LongReelStore:
                     self.android_overrides.setdefault(key, set()).update(fields - set(WEB_PREFERRED_COUNT_FIELDS))
                 if record.get("android_mismatch"):
                     row["android_mismatch"] = record["android_mismatch"]
-                self.rows = enrich_reel_collection_rows(self.rows)
+                scoped_indices = self.rows_by_canonical_url.get(canonical)
+                if scoped_indices:
+                    refreshed = enrich_reel_collection_rows([self._rows[idx] for idx in scoped_indices])
+                    affected_raw_urls: set[str] = set()
+                    for idx, new_row in zip(scoped_indices, refreshed):
+                        self._rows[idx] = new_row
+                        raw = str(new_row.get("url", "") or "")
+                        if raw:
+                            affected_raw_urls.add(raw)
+                    for raw in affected_raw_urls:
+                        self.rows_by_url[raw] = [
+                            self._rows[idx]
+                            for idx in scoped_indices
+                            if str(self._rows[idx].get("url", "") or "") == raw
+                        ]
+                else:
+                    self.rows = enrich_reel_collection_rows(self._rows)
                 self.dirty = True
                 return True
         return False
@@ -759,6 +837,10 @@ def _merge_external_android_metrics(
         (str(row.get("url", "")), str(row.get("collected_at", ""))): row
         for row in external_rows
     }
+    local_keys = {
+        (str(row.get("url", "")), str(row.get("collected_at", "")))
+        for row in local_rows
+    }
     changed = 0
     for row in local_rows:
         key = (str(row.get("url", "")), str(row.get("collected_at", "")))
@@ -771,6 +853,16 @@ def _merge_external_android_metrics(
         ):
             row.update(classification_fields(external))
             changed += 1
+        for text_field in ("title", "hashtags"):
+            ext_val = external.get(text_field, "")
+            if ext_val not in (None, "") and str(row.get(text_field, "")) != str(ext_val):
+                row[text_field] = ext_val
+                changed += 1
+        for fill_field in ("follower_count", "video_duration_seconds"):
+            ext_val = external.get(fill_field, "")
+            if not str(row.get(fill_field, "") or "").strip() and str(ext_val or "").strip():
+                row[fill_field] = ext_val
+                changed += 1
         if exact_visible_reel_count(str(row.get("view_count", ""))) is None or (
             external.get("view_count_source") == "instagram_android_profile"
             and row.get("view_count_source") != "instagram_android_profile"
@@ -796,6 +888,12 @@ def _merge_external_android_metrics(
             elif field not in {*ANDROID_COLLECTION_FIELDS, "comment_count"}:
                 continue
             row[field] = value
+            changed += 1
+    for external in external_rows:
+        key = (str(external.get("url", "")), str(external.get("collected_at", "")))
+        if key[0] and key not in local_keys:
+            local_rows.append(dict(external))
+            local_keys.add(key)
             changed += 1
     return enrich_reel_collection_rows(local_rows), changed
 

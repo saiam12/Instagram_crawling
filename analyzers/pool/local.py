@@ -17,19 +17,27 @@ key_pool.py
 
 import os
 import json
+import tempfile
+import threading
 import time
 import re
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from zoneinfo import ZoneInfo
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 from dotenv import load_dotenv
 
-load_dotenv()
-
 BASE_DIR = Path(__file__).resolve().parents[1]
+load_dotenv(BASE_DIR / ".env")
+load_dotenv()
 STATE_PATH = BASE_DIR / "output" / "gemini_usage_state.json"
 LIMITS_PATH = BASE_DIR / "model_limits.json"
 
@@ -65,17 +73,73 @@ def _today_str() -> str:
     return datetime.now(PACIFIC_TZ).strftime("%Y-%m-%d")
 
 
+_LOCAL_STATE_THREAD_LOCK = threading.RLock()
+
+
+@contextmanager
+def _state_file_lock():
+    STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = STATE_PATH.with_name(f".{STATE_PATH.name}.lock")
+    with _LOCAL_STATE_THREAD_LOCK:
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        locked = False
+        try:
+            deadline = time.monotonic() + 10.0
+            while True:
+                try:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+            yield
+        finally:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    else:
+                        fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
 def _load_state() -> dict:
     if STATE_PATH.exists():
-        with open(STATE_PATH, "r", encoding="utf-8") as f:
-            return json.load(f)
+        try:
+            with open(STATE_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
     return {}
 
 
 def _save_state(state: dict):
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{STATE_PATH.name}.", suffix=".tmp", dir=STATE_PATH.parent)
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        tmp_path.write_text(json.dumps(state, indent=2, ensure_ascii=False), encoding="utf-8")
+        for attempt in range(1, 6):
+            try:
+                os.replace(tmp_path, STATE_PATH)
+                break
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.03 * attempt)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 @dataclass
@@ -94,9 +158,9 @@ class KeyPoolExhaustedError(Exception):
 
 
 class GeminiKeyPool:
-    def __init__(self):
+    def __init__(self, models=None):
         self.keys = self._load_keys()
-        self.models = self._load_models()
+        self.models = self._load_models() if models is None else list(models)
         self.limits = _load_limits()
         self.state = _load_state()
 
@@ -192,10 +256,19 @@ class GeminiKeyPool:
                 and entry["minute_count"] < limits["rpm"]
                 and entry["day_count"] < limits["rpd"])
 
-    def mark_cooldown(self, combo: Combo, seconds: float = 60):
-        entry = self._combo_state(combo)
-        entry["cooldown_until"] = time.time() + max(1, seconds)
-        _save_state(self.state)
+    QUOTA_429_COOLDOWN_SECONDS = 300
+
+    def _reload_shared_state(self) -> None:
+        disk_state = _load_state()
+        if disk_state:
+            self.state.update(disk_state)
+
+    def mark_cooldown(self, combo: Combo, seconds: float = QUOTA_429_COOLDOWN_SECONDS):
+        with _state_file_lock():
+            self._reload_shared_state()
+            entry = self._combo_state(combo)
+            entry["cooldown_until"] = time.time() + max(1, seconds)
+            _save_state(self.state)
 
     def mark_quota_error(self, combo: Combo, exc: Exception) -> str:
         """일일 제한만 소진 처리하고 RPM/TPM 및 불명확한 429는 대기한다."""
@@ -205,8 +278,9 @@ class GeminiKeyPool:
             self.mark_exhausted(combo)
             return "일일 할당량 소진"
         retry = re.search(r'(?:retrydelay[\"\s:]+|retry in\s+)([0-9.]+)s', message)
-        self.mark_cooldown(combo, float(retry.group(1)) if retry else 60)
-        return "일시적 제한: 대기 후 재사용"
+        cooldown_seconds = max(self.QUOTA_429_COOLDOWN_SECONDS, float(retry.group(1)) if retry else 0)
+        self.mark_cooldown(combo, cooldown_seconds)
+        return f"일시적 제한(429): {int(cooldown_seconds // 60)}분간 사용 일시중지"
 
     def disable(self, combo: Combo, whole_key: bool = False):
         """인증/모델 오류 조합은 현재 실행 동안 제외한다."""
@@ -222,11 +296,13 @@ class GeminiKeyPool:
 
     def mark_exhausted(self, combo: Combo):
         """실제 API에서 일일 quota 에러를 받았을 때 호출. 이 조합을 오늘 한도만큼 다 쓴 걸로 강제 표시."""
-        limits = self.limits.get(combo.model, {"rpm": 5, "rpd": 20})
-        entry = self._combo_state(combo)
-        entry["minute_count"] = limits["rpm"]
-        entry["day_count"] = limits["rpd"]
-        _save_state(self.state)
+        with _state_file_lock():
+            self._reload_shared_state()
+            limits = self.limits.get(combo.model, {"rpm": 5, "rpd": 20})
+            entry = self._combo_state(combo)
+            entry["minute_count"] = limits["rpm"]
+            entry["day_count"] = limits["rpd"]
+            _save_state(self.state)
 
     # -----------------------------------------------------------------
     # 조합 획득
@@ -238,15 +314,17 @@ class GeminiKeyPool:
         지금 당장 쓸 수 있는 조합이 없으면 None을 반환한다 (RPM 제한 때문에 일시적으로
         막힌 것일 수도 있으니, 호출 쪽에서 잠깐 대기 후 재시도할지 결정).
         """
-        n = len(self.combos)
-        for i in range(n):
-            idx = (self._rr_index + i) % n
-            combo = self.combos[idx]
-            if self._is_available(combo):
-                self._rr_index = idx
-                self._reserve(combo)
-                return combo
-        return None
+        with _state_file_lock():
+            self._reload_shared_state()
+            n = len(self.combos)
+            for i in range(n):
+                idx = (self._rr_index + i) % n
+                combo = self.combos[idx]
+                if self._is_available(combo):
+                    self._rr_index = idx
+                    self._reserve(combo)
+                    return combo
+            return None
 
     def acquire_blocking(self, max_wait_sec: int = 90, poll_interval: int = 5) -> Combo:
         """

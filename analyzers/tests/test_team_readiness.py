@@ -100,3 +100,23 @@ class InsightPoolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 reel_insights.analyze_batch([], "gemini-3.7-flash")
         create.assert_not_called()
+
+    def test_single_api_key_without_pool_url_defaults_to_local_pool(self):
+        from pool.local import GeminiKeyPool
+        from pool.sheets import SheetsKeyPool, create_pool
+
+        with patch.dict(
+            os.environ,
+            {
+                "GEMINI_POOL_MODE": "",
+                "GEMINI_POOL_URL": "",
+                "GEMINI_API_KEYS": "",
+                "GEMINI_API_KEY": "single-teammate-key",
+                "GEMINI_MODELS": "gemini-3.6-flash",
+            },
+            clear=False,
+        ):
+            pool = create_pool()
+        self.assertIsInstance(pool, GeminiKeyPool)
+        self.assertNotIsInstance(pool, SheetsKeyPool)
+        self.assertEqual(pool.keys, [("key1", "single-teammate-key")])

@@ -49,6 +49,7 @@ from collectors.src.analysis_categories import ContentType, normalize_content_ty
 # 설정
 # ---------------------------------------------------------------------------
 
+load_dotenv(Path(__file__).resolve().parent / ".env")
 load_dotenv()  # .env 파일에서 환경변수 로드
 
 # Gemini에 inline(base64)으로 바로 보낼 수 있는 최대 용량(MB).
@@ -134,6 +135,27 @@ def _metadata_is_korean(info: dict) -> Optional[bool]:
     )
 
 
+MAX_VIDEO_DOWNLOAD_BYTES = 150 * 1024 * 1024
+
+
+def _download_bounded_bytes(url: str, *, headers: dict, timeout: int, max_bytes: int = MAX_VIDEO_DOWNLOAD_BYTES) -> tuple[bytes, dict]:
+    with requests.get(url, headers=headers, timeout=timeout, stream=True) as response:
+        response.raise_for_status()
+        content_length = response.headers.get("Content-Length")
+        if content_length and content_length.isdigit() and int(content_length) > max_bytes:
+            raise ValueError(f"영상 크기가 허용 한도({max_bytes // (1024 * 1024)}MB)를 초과했습니다.")
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in response.iter_content(chunk_size=262_144):
+            if not chunk:
+                continue
+            total += len(chunk)
+            if total > max_bytes:
+                raise ValueError(f"영상 크기가 허용 한도({max_bytes // (1024 * 1024)}MB)를 초과했습니다.")
+            chunks.append(chunk)
+        return b"".join(chunks), dict(response.headers)
+
+
 def get_instagram_video(reel_url: str) -> dict:
     """
     Instagram Reel을 디스크에 저장하지 않고
@@ -157,25 +179,25 @@ def get_instagram_video(reel_url: str) -> dict:
     print(f"  - shortcode : {info.get('id')}")
     print(f"  - duration  : {info.get('duration')}초")
 
-    response = requests.get(video_url, headers=headers, timeout=60)
-    response.raise_for_status()
+    video_bytes, _ = _download_bounded_bytes(video_url, headers=headers, timeout=60)
 
     thumbnail_bytes = None
     thumbnail_mime_type = None
     thumbnail_url = info.get("thumbnail")
     if thumbnail_url:
         try:
-            thumbnail_response = requests.get(thumbnail_url, headers=headers, timeout=30)
-            thumbnail_response.raise_for_status()
-            thumbnail_bytes = thumbnail_response.content
-            thumbnail_mime_type = thumbnail_response.headers.get("Content-Type", "image/jpeg").split(";", 1)[0]
+            thumb_data, thumb_headers = _download_bounded_bytes(
+                thumbnail_url, headers=headers, timeout=30, max_bytes=15 * 1024 * 1024
+            )
+            thumbnail_bytes = thumb_data
+            thumbnail_mime_type = thumb_headers.get("Content-Type", "image/jpeg").split(";", 1)[0]
             print("  - thumbnail : Instagram 메타데이터 커버 이미지 사용")
-        except requests.exceptions.RequestException as e:
+        except (requests.exceptions.RequestException, ValueError) as e:
             print(f"  - thumbnail : 커버 다운로드 실패, 영상 첫 프레임으로 대체 ({e})")
 
     return {
         "id": info.get("id"),
-        "video_bytes": response.content,
+        "video_bytes": video_bytes,
         "mime_type": "video/mp4",
         "thumbnail_bytes": thumbnail_bytes,
         "thumbnail_mime_type": thumbnail_mime_type,
@@ -497,7 +519,7 @@ def _build_config(response_schema=VideoAnalysis) -> types.GenerateContentConfig:
     )
 
 
-def _call_with_pool(pool: GeminiKeyPool, call_fn, max_attempts: Optional[int] = None):
+def _call_with_pool(pool: GeminiKeyPool, call_fn, max_attempts: Optional[int] = None, parse_fn=None):
     """
     call_fn(client, model) -> response 형태의 함수를 받아서,
     풀에서 (키, 모델) 조합을 하나씩 꺼내가며 성공할 때까지 시도한다.
@@ -505,6 +527,8 @@ def _call_with_pool(pool: GeminiKeyPool, call_fn, max_attempts: Optional[int] = 
     일일 한도는 소진 처리하고, 일시적 제한은 대기 후 재사용한다.
     인증/모델 오류는 제외하고 요청 자체의 오류는 즉시 반환한다.
     """
+    import httpx
+
     max_attempts = max_attempts or MAX_API_ATTEMPTS
     last_exc = None
 
@@ -518,6 +542,8 @@ def _call_with_pool(pool: GeminiKeyPool, call_fn, max_attempts: Optional[int] = 
         try:
             client = genai.Client(api_key=combo.api_key)
             response = call_fn(client, combo.model)
+            if parse_fn is not None:
+                return parse_fn(response)
             return response
         except genai_errors.APIError as e:
             call_error = e
@@ -540,6 +566,17 @@ def _call_with_pool(pool: GeminiKeyPool, call_fn, max_attempts: Optional[int] = 
                 print(f"    -> {combo.combo_id} 모델을 사용할 수 없습니다. 다음 조합을 시도합니다.")
             else:
                 raise
+        except (httpx.TimeoutException, httpx.TransportError, requests.RequestException) as e:
+            call_error = e
+            last_exc = e
+            print(f"    -> {combo.combo_id} 네트워크 전송 오류({type(e).__name__}). 다른 조합으로 넘어갑니다.")
+            pool.mark_cooldown(combo, 2)
+        except (ValueError, json.JSONDecodeError) as e:
+            call_error = e
+            last_exc = e
+            if response is None:
+                raise
+            print(f"    -> {combo.combo_id} 응답 스키마/JSON 검증 실패. 다음 시도를 진행합니다.")
         except BaseException as e:
             call_error = e
             raise
@@ -598,8 +635,7 @@ def _analyze_inline(
             config=_build_config(),
         )
 
-    response = _call_with_pool(pool, _call)
-    return _parse_analysis(response.text, korean)
+    return _call_with_pool(pool, _call, parse_fn=lambda resp: _parse_analysis(resp.text, korean))
 
 
 def _analyze_via_files_api(
@@ -652,9 +688,7 @@ def _analyze_via_files_api(
                     except Exception:
                         print("  - 임시 업로드 파일 삭제에 실패했습니다.")
 
-        response = _call_with_pool(pool, _call)
-
-        return _parse_analysis(response.text, korean)
+        return _call_with_pool(pool, _call, parse_fn=lambda resp: _parse_analysis(resp.text, korean))
     finally:
         if tmp_path and os.path.exists(tmp_path):
             os.remove(tmp_path)
@@ -735,8 +769,11 @@ def _analyze_group_inline(pool: GeminiKeyPool, reels: list[dict]) -> list[dict]:
             config=_build_config(GroupedVideoAnalyses),
         )
 
-    response = _call_with_pool(pool, _call)
-    return _parse_grouped_response(response.text, len(reels), [reel["korean"] for reel in reels])
+    return _call_with_pool(
+        pool,
+        _call,
+        parse_fn=lambda resp: _parse_grouped_response(resp.text, len(reels), [reel["korean"] for reel in reels]),
+    )
 
 
 def _analyze_group_via_files_api(pool: GeminiKeyPool, reels: list[dict]) -> list[dict]:
@@ -779,8 +816,11 @@ def _analyze_group_via_files_api(pool: GeminiKeyPool, reels: list[dict]) -> list
                     except Exception:
                         print("  - 임시 업로드 파일 삭제에 실패했습니다.")
 
-        response = _call_with_pool(pool, _call)
-        return _parse_grouped_response(response.text, len(reels), [reel["korean"] for reel in reels])
+        return _call_with_pool(
+            pool,
+            _call,
+            parse_fn=lambda resp: _parse_grouped_response(resp.text, len(reels), [reel["korean"] for reel in reels]),
+        )
     finally:
         for path in temp_paths:
             if os.path.exists(path):

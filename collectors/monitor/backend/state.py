@@ -23,19 +23,43 @@ COLLECTORS = BASE.parent
 UTC = timezone.utc
 
 
+_SHORTCODE_RE = re.compile(r"https?://(?:www\.)?instagram\.com/(?:reels?|p)/([A-Za-z0-9_-]+)", re.I)
+_REFRESH_SUMMARY_CACHE: dict[str, tuple[tuple, dict]] = {}
+
+
+def _extract_shortcode(value: object) -> str:
+    match = _SHORTCODE_RE.search(str(value or ""))
+    return match[1] if match else ""
+
+
+def _count_json_files(directory: Path) -> int:
+    try:
+        with os.scandir(directory) as entries:
+            return sum(1 for entry in entries if entry.is_file() and entry.name.endswith(".json"))
+    except OSError:
+        return 0
+
+
 def project_korean(detail, selected="all"):
     """Filter recorded metrics while retaining actual process/queue health."""
-    result = {key: value for key, value in detail.items() if key not in {"rows", "logs"}}
+    result = {
+        key: value
+        for key, value in detail.items()
+        if key not in {"rows", "logs", "_row_ts", "_row_search", "_latest_by_shortcode", "_stamp"}
+    }
     if selected == "all":
         return result
-    rows = [row for row in detail["rows"] if matches_korean(row, selected)]
+    row_ts = detail.get("_row_ts") or [timestamp(row.get("collected_at")) for row in detail["rows"]]
+    filtered_pairs = [(row, ts) for row, ts in zip(detail["rows"], row_ts) if matches_korean(row, selected)]
+    rows = [row for row, _ in filtered_pairs]
+    filtered_ts = [ts for _, ts in filtered_pairs]
     rounds = Counter()
     for row in rows:
         value = str(row.get("collection_number") or "").strip()
         rounds[int(value) if value.isdecimal() and int(value) > 0 else 0] += 1
     current = time.time()
     result["summary"] = {**detail["summary"], "unique": len({row.get("url") for row in rows}),
-                         "snapshots": len(rows), "last_hour": sum(timestamp(row.get("collected_at")) >= current - 3600 for row in rows),
+                         "snapshots": len(rows), "last_hour": sum(ts >= current - 3600 for ts in filtered_ts),
                          "rounds": [{"round": number or None, "count": rounds[number]}
                                     for number in sorted(rounds, key=lambda number: (number == 0, number))],
                          "last_collected_at": rows[0].get("collected_at") if rows else ""}
@@ -43,19 +67,18 @@ def project_korean(detail, selected="all"):
         counts = Counter(int(value // 300) * 300 for value in times
                          if detail["chart_times"][0] <= value <= current)
         return [counts[start] for start in detail["chart_times"]]
-    def shortcode(value):
-        match = re.search(r"https?://(?:www\.)?instagram\.com/(?:reels?|p)/([A-Za-z0-9_-]+)", str(value or ""), re.I)
-        return match[1] if match else ""
-    latest = {}
-    for row in detail["rows"]:  # Snapshot rows are ordered newest first.
-        code = shortcode(row.get("url"))
-        if code:
-            latest.setdefault(code, row)
+    latest = detail.get("_latest_by_shortcode")
+    if latest is None:
+        latest = {}
+        for row in detail["rows"]:
+            code = _extract_shortcode(row.get("url"))
+            if code:
+                latest.setdefault(code, row)
     android_times = [timestamp(event["at"]) for event in detail["logs"]
                      if event["event"] == "reel_metric_collected"
-                     and (row := latest.get(shortcode(event.get("message")))) is not None
+                     and (row := latest.get(_extract_shortcode(event.get("message")))) is not None
                      and matches_korean(row, selected)]
-    result["web"] = {**detail["web"], "bins": bins(timestamp(row.get("collected_at")) for row in rows)}
+    result["web"] = {**detail["web"], "bins": bins(filtered_ts)}
     result["android"] = {**detail["android"], "bins": bins(android_times)}
     return result
 
@@ -82,8 +105,29 @@ def read_json(path: Path) -> dict:
 
 def refresh_summary(path: Path) -> dict:
     inbox = path / '.collector' / 'refresh_inbox'
+    queue_path = inbox / 'queue.json'
+    capacity_path = inbox / 'capacity.json'
+    refresh_status_path = path / '.collector' / 'refresh_status.json'
+    local_status_path = path / 'collector_status.json'
+    cache_key = str(path)
+    sig = (
+        inbox.is_dir(),
+        signature(queue_path),
+        signature(capacity_path),
+        signature(refresh_status_path),
+        signature(local_status_path),
+        (path / 'reels_updated.xlsx').exists(),
+    )
+    cached = _REFRESH_SUMMARY_CACHE.get(cache_key)
+    if cached and cached[0] == sig:
+        base = dict(cached[1])
+        runtime = dict(base.get('runtime') or {})
+        if runtime.get('started_at') and not runtime.get('finished_at'):
+            runtime['alive'] = process_info(runtime.get('pid'), runtime['started_at'])['alive']
+        base['runtime'] = runtime
+        return base
     try:
-        jobs = json.loads((inbox / 'queue.json').read_text(encoding='utf-8-sig'))
+        jobs = json.loads(queue_path.read_text(encoding='utf-8-sig'))
         if not isinstance(jobs, list) or not all(isinstance(job, dict) and isinstance(job.get('urls', []), list)
                                               and all(isinstance(url, str) for url in job.get('urls', [])) for job in jobs):
             raise ValueError('Invalid inbox queue')
@@ -98,25 +142,35 @@ def refresh_summary(path: Path) -> dict:
     except (OSError, ValueError, TypeError):
         counts = dict.fromkeys(('queued', 'registered', 'cancelled'))
         warning = '입력 큐 파일을 읽지 못했습니다. 잠시 후 다시 확인합니다.'
-    capacity_path = inbox / 'capacity.json'
     capacity = read_json(capacity_path)
     status = capacity.get('status') if isinstance(capacity.get('status'), dict) else {}
     reservations = capacity.get('reservations') if isinstance(capacity.get('reservations'), dict) else {}
-    runtime = read_json(path / '.collector' / 'refresh_status.json')
+    runtime = read_json(refresh_status_path)
     if runtime:
         runtime = {**runtime, 'scope': 'run'}
     else:
-        local = read_json(path / 'collector_status.json')
+        local = read_json(local_status_path)
         runtime = {key: local.get(key) for key in ('started_at', 'finished_at', 'state', 'pid')}
         runtime.update(scope='batch', age_intervals=None)
-    if runtime.get('started_at') and not runtime.get('finished_at'):
-        runtime['alive'] = process_info(runtime.get('pid'), runtime['started_at'])['alive']
-    return {**counts, 'has_inbox': inbox.is_dir(), 'warning': warning,
-            'runtime': runtime,
-            'hourly_capacity': status.get('hourly_capacity') if status.get('measured') else None,
-            'reserved': sum(value for value in reservations.values() if isinstance(value, int) and value >= 0) if capacity else None,
-            'capacity_at': datetime.fromtimestamp(signature(capacity_path)[0] / 1e9, UTC).isoformat() if capacity else '',
-            'output_name': 'reels_updated.xlsx' if not inbox.is_dir() and (path / 'reels_updated.xlsx').exists() else 'reels.xlsx'}
+    summary_base = {
+        **counts,
+        'has_inbox': inbox.is_dir(),
+        'warning': warning,
+        'runtime': dict(runtime),
+        'hourly_capacity': status.get('hourly_capacity') if status.get('measured') else None,
+        'reserved': sum(value for value in reservations.values() if isinstance(value, int) and value >= 0) if capacity else None,
+        'capacity_at': datetime.fromtimestamp(signature(capacity_path)[0] / 1e9, UTC).isoformat() if capacity else '',
+        'output_name': 'reels_updated.xlsx' if not inbox.is_dir() and (path / 'reels_updated.xlsx').exists() else 'reels.xlsx',
+    }
+    if len(_REFRESH_SUMMARY_CACHE) >= 32:
+        _REFRESH_SUMMARY_CACHE.clear()
+    _REFRESH_SUMMARY_CACHE[cache_key] = (sig, summary_base)
+    out = dict(summary_base)
+    rt = dict(runtime)
+    if rt.get('started_at') and not rt.get('finished_at'):
+        rt['alive'] = process_info(rt.get('pid'), rt['started_at'])['alive']
+    out['runtime'] = rt
+    return out
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -126,7 +180,14 @@ def write_json(path: Path, value: dict) -> None:
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump(value, stream, ensure_ascii=False, indent=2)
-        os.replace(temporary, path)
+        for attempt in range(1, 6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt >= 5:
+                    raise
+                time.sleep(0.03 * attempt)
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -203,6 +264,10 @@ def process_info(pid, started_at: str = "") -> dict:
 
 def owner_info(owner: dict) -> dict:
     result = process_info(owner.get("pid"), owner.get("started_at", ""))
+    if result["pid"] > 0 and result["alive"] is None:
+        # Same-user monitor/collector processes allow PROCESS_QUERY_LIMITED_INFORMATION (0x1000).
+        # Access denied means an elevated/system process recycled the exited PID.
+        result["alive"] = False
     if result["image"] and Path(result["image"]).name.lower() not in {"python.exe", "pythonw.exe", "python"}:
         result["alive"] = False
     return result
@@ -230,10 +295,24 @@ class Snapshot:
     def __init__(self, root: Path):
         self.root = root.resolve()
         self.cache: dict[str, tuple] = {}
+        self.row_meta: dict[str, tuple[list[float], list[str], dict[str, dict], tuple]] = {}
         self.last_good: dict[str, list] = {}
+        self._completed_json_cache: dict[str, tuple[tuple[int, int], dict]] = {}
         self.log_history = {}
+        self._log_scan_offsets: dict[Path, tuple[int, str, int]] = {}
         self.android_health = AndroidHealth()
         self.web_error_records = {}
+
+    def _read_completed_json(self, file: Path, file_sig: tuple[int, int]) -> dict:
+        cache_key = str(file)
+        cached = self._completed_json_cache.get(cache_key)
+        if cached is not None and cached[0] == file_sig:
+            return cached[1]
+        parsed = read_json(file)
+        if len(self._completed_json_cache) >= 4096:
+            self._completed_json_cache.clear()
+        self._completed_json_cache[cache_key] = (file_sig, parsed)
+        return parsed
 
     def active_web_error(self, dataset_id, local, scheduler, saved_at):
         active = []
@@ -287,10 +366,32 @@ class Snapshot:
         journal = history.with_name(history.name + ".pending.jsonl")
         queue = path / ".collector" / "android_metric_queue"
         # Recollection results remain here after the collector consumes completed/.
-        files = sorted({file for name in ("completed", "recollection_completed")
-                        for file in (queue / name).glob("*.json")}, key=lambda file: (file.name, str(file)))
-        stamp = (signature(history), signature(journal), signature(path / ".collector" / "korean_overrides.json"), signature(path / ".collector" / "account_countries.json"),
-                 tuple((str(p), signature(p)) for p in files))
+        file_entries: list[tuple[str, Path, tuple[int, int]]] = []
+        seen_paths: set[str] = set()
+        for name in ("completed", "recollection_completed"):
+            folder = queue / name
+            if not folder.is_dir():
+                continue
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if entry.is_file() and entry.name.endswith(".json") and entry.path not in seen_paths:
+                            try:
+                                stat = entry.stat()
+                            except OSError:
+                                continue
+                            seen_paths.add(entry.path)
+                            file_entries.append((entry.name, Path(entry.path), (stat.st_mtime_ns, stat.st_size)))
+            except OSError:
+                continue
+        file_entries.sort(key=lambda item: (item[0], str(item[1])))
+        stamp = (
+            signature(history),
+            signature(journal),
+            signature(path / ".collector" / "korean_overrides.json"),
+            signature(path / ".collector" / "account_countries.json"),
+            tuple((str(item[1]), item[2]) for item in file_entries),
+        )
         key = dataset["id"]
         if self.cache.get(key, (None,))[0] == stamp:
             return self.cache[key][1:]
@@ -310,8 +411,8 @@ class Snapshot:
                             continue
                         if isinstance(row, dict) and row.get("url") and timestamp(row.get("collected_at")):
                             records.setdefault((row["url"], row["collected_at"]), row)
-            for file in files:
-                result = read_json(file)
+            for _name, file, file_sig in file_entries:
+                result = self._read_completed_json(file, file_sig)
                 target = result.get("target") or {}
                 row = records.get((target.get("url"), target.get("collected_at")))
                 if row is not None and isinstance(result.get("metrics"), dict) and android_result_matches_reel(result, row):
@@ -332,9 +433,18 @@ class Snapshot:
             for original, row in zip(originals, rows):
                 if "korean" in original and row.get("korean_source") != "manual":
                     row["korean"] = original["korean"]
+            row_ts: list[float] = []
+            row_search: list[str] = []
+            latest_by_shortcode: dict[str, dict] = {}
             for row in rows:
                 row["android_available"] = all(row.get(field) not in (None, "") for field in ("share_count", "saved_count"))
+                row_ts.append(timestamp(row.get("collected_at")))
+                row_search.append(" ".join(str(row.get(k, "")) for k in ("username", "title", "hashtags", "url")).casefold())
+                code = _extract_shortcode(row.get("url"))
+                if code:
+                    latest_by_shortcode.setdefault(code, row)
             self.last_good[key] = rows
+            self.row_meta[key] = (row_ts, row_search, latest_by_shortcode, stamp)
             warning = ""
         except (OSError, csv.Error, UnicodeError) as error:
             rows = self.last_good.get(key, [])
@@ -354,20 +464,34 @@ class Snapshot:
             tone = "danger" if any(word in event for word in ("failed", "error", "stopped")) else "warning" if any(word in event for word in ("retry", "recovery", "requeued", "expired", "unreadable")) else "info"
             return {"id": f"{source}:{parts[0]}:{index}", "at": parts[0], "source": source,
                     "event": event, "message": message[:2000], "tone": tone}
+        lifecycle_keywords = ("worker_stopped", "worker_started", "collection_stopped", "collection_stop_requested", "collector_started")
         for source in ("python", "android"):
             path = dataset["path"] / ".collector" / f"{source}.log"
             checked, stamp, archived = self.log_history.get(path, (0, None, []))
-            if time.monotonic() - checked > 60 and signature(path) != stamp:
-                history = []
+            current_sig = signature(path)
+            if time.monotonic() - checked > 60 and current_sig != stamp:
                 try:
-                    with path.open(encoding="utf-8-sig", errors="replace") as stream:
-                        for index, line in enumerate(stream):
-                            if any(word in line for word in ("worker_stopped", "worker_started", "collection_stopped", "collection_stop_requested", "collector_started")):
-                                record = parse(source, index, line)
-                                if record:
-                                    history.append(record)
+                    prev_offset, prev_header, prev_index = self._log_scan_offsets.get(path, (0, "", 0))
+                    with path.open("rb") as raw_stream:
+                        first_line = raw_stream.readline().decode("utf-8-sig", errors="replace").strip()
+                        raw_stream.seek(0, 2)
+                        total_size = raw_stream.tell()
+                        can_append = prev_offset > 0 and total_size >= prev_offset and first_line == prev_header
+                        start_offset = prev_offset if can_append else 0
+                        history = list(archived) if can_append else []
+                        line_index = prev_index if can_append else 0
+                        raw_stream.seek(start_offset)
+                        chunk_text = raw_stream.read().decode("utf-8-sig", errors="replace")
+                        new_offset = raw_stream.tell()
+                    for offset_idx, line in enumerate(chunk_text.splitlines(), start=line_index):
+                        if any(word in line for word in lifecycle_keywords):
+                            record = parse(source, offset_idx, line)
+                            if record:
+                                history.append(record)
+                    total_lines = line_index + chunk_text.count("\n")
                     archived = history[-1000:]
-                    self.log_history[path] = (time.monotonic(), signature(path), archived)
+                    self._log_scan_offsets[path] = (new_offset, first_line, total_lines)
+                    self.log_history[path] = (time.monotonic(), current_sig, archived)
                 except OSError:
                     pass
             events.extend(archived)
@@ -424,10 +548,8 @@ class Snapshot:
             android_state, android_tone = "실행 중 · 응답 확인", "warning"
         counts = {}
         for name in ("pending", "working", "completed"):
-            try:
-                counts[name] = sum(1 for file in (worker / name).glob("*.json"))
-            except OSError:
-                counts[name] = None
+            folder = worker / name
+            counts[name] = _count_json_files(folder) if folder.exists() else 0
         android_alert = ""
         device_health = {"state": "not_monitored", "alert": "", "checked_at": ""}
         intentional_stop = read_json(path / ".collector" / "collection_stop.json").get("stop_requested") is True
@@ -448,30 +570,36 @@ class Snapshot:
             elif device_health["state"] in {"unknown", "booting", "unresponsive"}:
                 android_state, android_tone = device_health["label"], "warning"
                 android_error = device_health.get("detail", "")
+        meta = self.row_meta.get(dataset["id"])
+        row_ts = meta[0] if meta and len(meta[0]) == len(rows) else [timestamp(r.get("collected_at")) for r in rows]
+        row_search = meta[1] if meta and len(meta[1]) == len(rows) else [" ".join(str(r.get(k, "")) for k in ("username", "title", "hashtags", "url")).casefold() for r in rows]
+        latest_by_shortcode = meta[2] if meta and len(meta[0]) == len(rows) else None
+        row_stamp = meta[3] if meta else ()
         current = time.time()
         bucket_start = int(current // 300) * 300
         chart_times = [bucket_start - index * 300 for index in range(11, -1, -1)]
         session_start = timestamp(scheduler.get("started_at"))
         session_end = timestamp(scheduler.get("ends_at")) or current
-        session_new_count = len({row["url"] for row in rows
+        session_new_count = len({row["url"] for row, ts in zip(rows, row_ts)
                                  if str(row.get("collection_number")).strip() == "1"
-                                 and session_start <= timestamp(row.get("collected_at")) <= session_end}) if session_start else None
+                                 and session_start <= ts <= session_end}) if session_start else None
         round_counts = Counter()
         for row in rows:
             value = str(row.get("collection_number") or "").strip()
             round_counts[int(value) if value.isdecimal() and int(value) > 0 else 0] += 1
         def bins(source):
-            times = [timestamp(r.get("collected_at")) for r in rows] if source == "python" else [timestamp(e["at"]) for e in logs if e["event"] == "reel_metric_collected"]
+            times = row_ts if source == "python" else [timestamp(e["at"]) for e in logs if e["event"] == "reel_metric_collected"]
             values = Counter(int(value // 300) * 300 for value in times if chart_times[0] <= value <= current)
             return [values[start] for start in chart_times]
         return {"id": dataset["id"], "name": dataset["name"], "label": dataset["label"], "source": dataset.get('source', 'collector'),
                 "refresh": refresh_summary(path) if dataset.get('source') == 'refresh' else None,
-                "rows": rows, "warning": warning, "logs": logs, "chart_times": chart_times,
+                "rows": rows, "_row_ts": row_ts, "_row_search": row_search, "_latest_by_shortcode": latest_by_shortcode, "_stamp": row_stamp,
+                "warning": warning, "logs": logs, "chart_times": chart_times,
                 "summary": {"unique": len({r.get('url') for r in rows}), "snapshots": len(rows),
                             "session_new_count": session_new_count,
                             "rounds": [{"round": number or None, "count": round_counts[number]}
                                        for number in sorted(round_counts, key=lambda number: (number == 0, number))],
-                            "last_hour": sum(timestamp(r.get("collected_at")) >= current - 3600 for r in rows),
+                            "last_hour": sum(ts >= current - 3600 for ts in row_ts),
                             "last_collected_at": rows[0].get("collected_at") if rows else "", "queue": counts},
                 "web": {"label": web_state, "tone": web_tone, "process": web_process, "last_success": web_saved,
                         "last_activity": last_activity["python"], "updated_at": local.get("updated_at") or scheduler.get("updated_at"),

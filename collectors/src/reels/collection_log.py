@@ -15,6 +15,7 @@ def collection_log_path(data_dir: Path | str, source: str) -> Path:
     filenames = {
         "python": PYTHON_COLLECTION_LOG_FILENAME,
         "android": ANDROID_COLLECTION_LOG_FILENAME,
+        "monitor": PYTHON_COLLECTION_LOG_FILENAME,
     }
     try:
         filename = filenames[source]

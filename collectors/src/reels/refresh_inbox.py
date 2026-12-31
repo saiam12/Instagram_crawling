@@ -278,6 +278,7 @@ class RefreshInbox:
             append_collection_log(self.data_dir, 'python', 'refresh_inbox_queued', input=str(self.workbook), count=len(urls), batch_id=digest)
 
     def drain(self):
+        pending_work: list[tuple[str, Path, set[str]]] = []
         with self.mutex:
             blocked = {url for job in self.jobs if job.get('kind') == 'cancel' for url in job['urls']}
             for job in self.jobs:
@@ -286,23 +287,55 @@ class RefreshInbox:
                 active = set(job['urls']) - blocked
                 if not active:
                     job['state'] = 'cancelled'
+                    stage_file = Path(job['stage']) if job.get('stage') else None
+                    if stage_file is not None:
+                        stage_file.unlink(missing_ok=True)
                     self.save()
                     continue
-                source = Path(job['stage'])
+                pending_work.append((job['id'], Path(job['stage']), active))
+
+        for job_id, source, active in pending_work:
+            filtered = source.with_name(source.stem + '_accepted.xlsx')
+            try:
                 rows = read_reel_records_from_xlsx(source, include_row_numbers=True)
                 selected = {int(row['_xlsx_row_number']) for row in rows if row['url'] in active}
-                filtered = source.with_name(source.stem + '_accepted.xlsx')
                 content = source.read_bytes()
-                atomic_bytes(filtered, rewrite_rows(content, rows[0]['_xlsx_sheet_path'], lambda row: row < min(int(r['_xlsx_row_number']) for r in rows) or row in selected))
+                atomic_bytes(
+                    filtered,
+                    rewrite_rows(
+                        content,
+                        rows[0]['_xlsx_sheet_path'],
+                        lambda row: row < min(int(r['_xlsx_row_number']) for r in rows) or row in selected,
+                    ),
+                )
                 import_refresh_snapshots(filtered, self.data_dir)
+
                 async def publish():
-                    store = await LongReelStore.create(self.data_dir / REEL_HISTORY_DIRECTORY / REEL_HISTORY_FILENAME, disable_recollect_cooldown=True)
+                    store = await LongReelStore.create(
+                        self.data_dir / REEL_HISTORY_DIRECTORY / REEL_HISTORY_FILENAME,
+                        disable_recollect_cooldown=True,
+                    )
                     await store.flush()
                     await store.export_outputs()
+
                 asyncio.run(publish())
-                job['state'] = 'registered'
+            finally:
+                filtered.unlink(missing_ok=True)
+            with self.mutex:
+                for job in self.jobs:
+                    if job['id'] == job_id:
+                        job['state'] = 'registered'
+                        break
                 self.save()
-            return list(dict.fromkeys(url for job in self.jobs if job['state'] == 'registered' for url in job['urls'] if url not in blocked))
+            source.unlink(missing_ok=True)
+
+        with self.mutex:
+            blocked = {url for job in self.jobs if job.get('kind') == 'cancel' for url in job['urls']}
+            return list(
+                dict.fromkeys(
+                    url for job in self.jobs if job['state'] == 'registered' for url in job['urls'] if url not in blocked
+                )
+            )
 
     def start(self):
         if not self.lock.acquire():

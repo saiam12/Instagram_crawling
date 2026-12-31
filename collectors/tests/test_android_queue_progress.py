@@ -120,3 +120,52 @@ class AndroidQueueProgressTests(unittest.TestCase):
             self.assertIn("[3/3]", terminal[2])
             status = json.loads(browser._android_metric_queue_paths(directory)["status"].read_text(encoding="utf-8"))
             self.assertEqual(status["reel_attempts_started"], 3)
+
+    def test_stale_unmatched_completions_are_quarantined_while_fresh_and_journaled_stay_pending(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            collector_dir = root / ".collector"
+            collector_dir.mkdir(parents=True)
+            history_path = collector_dir / "reels_history_active.csv"
+            history_path.write_text(
+                "url,collected_at,username,share_count\n"
+                "https://www.instagram.com/reels/item1/,2026-11-08T12:00:00Z,author,\n",
+                encoding="utf-8",
+            )
+            journal_path = Path(f"{history_path}.pending.jsonl")
+            journal_path.write_text(
+                json.dumps({"url": "https://www.instagram.com/reels/item2/", "collected_at": "2026-11-08T12:00:00Z"}) + "\n",
+                encoding="utf-8",
+            )
+            paths = browser._android_metric_queue_paths(root)
+            paths["completed"].mkdir(parents=True, exist_ok=True)
+            now = browser.utc_now()
+            stale_ts = browser.isoformat_utc(now - timedelta(hours=2))
+            fresh_ts = browser.isoformat_utc(now - timedelta(minutes=1))
+
+            def write_completed(name: str, item_idx: int, completed_at: str) -> Path:
+                p = paths["completed"] / f"{name}.json"
+                browser.write_json_atomic(p, {
+                    "job_id": name,
+                    "kind": "",
+                    "completed_at": completed_at,
+                    "target": {"url": f"https://www.instagram.com/reels/item{item_idx}/", "collected_at": "2026-11-08T12:00:00Z"},
+                    "metrics": {"share_count": 7},
+                    "observed_reel_url": f"https://www.instagram.com/reels/item{item_idx}/",
+                    "observed_username": "author",
+                    "status": "collected",
+                })
+                return p
+
+            journaled_file = write_completed("journaled", 2, stale_ts)
+            fresh_file = write_completed("fresh", 3, fresh_ts)
+            orphan_file = write_completed("orphan", 4, stale_ts)
+
+            summary = browser.apply_completed_android_metric_jobs(root, export_outputs=False)
+
+            self.assertFalse(orphan_file.exists())
+            quarantined = paths["root"] / "unmatched_completed" / "orphan.json"
+            self.assertTrue(quarantined.is_file())
+            self.assertTrue(journaled_file.is_file())
+            self.assertTrue(fresh_file.is_file())
+            self.assertEqual(summary["pending"], 2)

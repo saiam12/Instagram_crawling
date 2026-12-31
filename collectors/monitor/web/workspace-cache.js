@@ -2,7 +2,8 @@
 // Shared last-workspace storage for file exploration and video planning.
 window.CollectorWorkspaceCache = (() => {
   const databases = new Map();
-  async function action(name, operation, value) {
+  async function action(name, operation, value, key = "last") {
+    const explicitKey = arguments.length >= 4 && key !== undefined;
     if (!databases.has(name)) databases.set(name, new Promise((resolve, reject) => {
       const request = indexedDB.open(name, 1);
       request.onupgradeneeded = () => request.result.createObjectStore("workspace");
@@ -18,7 +19,20 @@ window.CollectorWorkspaceCache = (() => {
     return new Promise((resolve, reject) => {
       const transaction = database.transaction("workspace", operation === "get" ? "readonly" : "readwrite");
       const store = transaction.objectStore("workspace");
-      const request = operation === "put" ? store.put(value, "last") : operation === "delete" ? store.delete("last") : store.get("last");
+      let request;
+      if (operation === "put") {
+        request = store.put(value, key);
+      } else if (operation === "delete") {
+        if (explicitKey) {
+          request = store.delete(key);
+        } else {
+          store.delete("last");
+          store.delete("data");
+          request = store.delete("state");
+        }
+      } else {
+        request = store.get(key);
+      }
       transaction.oncomplete = () => resolve(request.result);
       transaction.onerror = () => reject(transaction.error || request.error);
       transaction.onabort = () => reject(transaction.error || new Error("브라우저 저장이 취소되었습니다."));

@@ -277,6 +277,8 @@ async def drain_caption_refresh_queue(
     cooldown_seconds: float = 1.0,
 ) -> int:
     """Process pending caption refresh requests using the authenticated Web page."""
+    if page is None:
+        return 0
     jobs = list_pending_caption_refresh_jobs(data_dir)
     if not jobs:
         return 0
@@ -366,12 +368,13 @@ async def drain_caption_refresh_queue(
                 completed_shortcodes.append(shortcode)
             else:
                 # Empty metadata without fatal HTTP code (timeout or temporary network glitch)
+                failure_detail = err_msg or ("method_b_empty" if diag_status == "disabled" else diag_status) or "empty_metadata"
                 attempts = int(job.get("attempts") or 0) + 1
                 if attempts >= MAX_REFRESH_ATTEMPTS:
                     logger.warning("[CAPTION_REFRESH] Max retries reached for %s. Archiving as failed.", shortcode)
-                    fail_caption_refresh_job(data_dir, shortcode, reason=f"max_retries_exceeded: {err_msg or diag_status}")
+                    fail_caption_refresh_job(data_dir, shortcode, reason=f"max_retries_exceeded: {failure_detail}")
                 else:
-                    _update_job_attempts(data_dir, shortcode, attempts, err_msg or diag_status)
+                    _update_job_attempts(data_dir, shortcode, attempts, failure_detail)
 
             # Cooldown safety pause between items
             if cooldown_seconds > 0 and job != jobs[:max_items][-1]:

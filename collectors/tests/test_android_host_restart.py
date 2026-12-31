@@ -12,16 +12,29 @@ from pathlib import Path
 class AndroidHostRestartTests(unittest.TestCase):
     def test_host_restart_targets_only_verified_emulator_and_preserves_data(self):
         script = Path(__file__).resolve().parents[1] / "scripts" / "android" / "restart-android.ps1"
-        for scenario in ("valid", "headless", "delayed_exit", "already_exited", "wrong_process", "multiple_owners", "invalid_avd"):
+        for scenario in (
+            "valid",
+            "headless",
+            "delayed_exit",
+            "already_exited",
+            "crashed_with_avd",
+            "crashed_without_avd",
+            "crashed_invalid_avd",
+            "wrong_process",
+            "multiple_owners",
+            "invalid_avd",
+        ):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 emulator = Path(directory) / "emulator.exe"
                 emulator.touch()
                 harness = r'''
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $global:actions = @()
 $global:exitChecks = 0
 function Get-NetTCPConnection {
     param($State, $LocalPort)
     if ($LocalPort -ne 5554) { throw 'Wrong port' }
+    if ($env:RESTART_TEST_SCENARIO -like 'crashed_*') { return }
     [pscustomobject]@{OwningProcess=1234}
     if ($env:RESTART_TEST_SCENARIO -eq 'multiple_owners') {
         [pscustomobject]@{OwningProcess=5678}
@@ -56,7 +69,10 @@ function Start-Process {
     $global:actions += [pscustomobject]@{path=$FilePath; window=$WindowStyle; args=$ArgumentList}
 }
 try {
-    & $env:RESTART_TEST_SCRIPT -DeviceId emulator-5554 -EmulatorPath $env:RESTART_TEST_EMULATOR
+    $params = @{ DeviceId = 'emulator-5554'; EmulatorPath = $env:RESTART_TEST_EMULATOR }
+    if ($env:RESTART_TEST_SCENARIO -eq 'crashed_with_avd') { $params.Avd = 'Small_Phone' }
+    if ($env:RESTART_TEST_SCENARIO -eq 'crashed_invalid_avd') { $params.Avd = 'bad name' }
+    & $env:RESTART_TEST_SCRIPT @params
     [pscustomobject]@{ok=$true; actions=@($global:actions)} | ConvertTo-Json -Depth 5 -Compress
 } catch {
     [pscustomobject]@{ok=$false; actions=@($global:actions); error=$_.Exception.Message} | ConvertTo-Json -Depth 5 -Compress
@@ -70,12 +86,21 @@ try {
                     creationflags=subprocess.CREATE_NO_WINDOW,
                 )
                 observed = json.loads(result.stdout)
-                if scenario not in {"valid", "headless", "delayed_exit", "already_exited"}:
+                if scenario not in {"valid", "headless", "delayed_exit", "already_exited", "crashed_with_avd"}:
                     self.assertFalse(observed["ok"])
                     self.assertEqual(observed["actions"], [])
                     continue
                 self.assertTrue(observed["ok"], observed)
-                self.assertEqual(observed["actions"][0], "stop:1234")
-                launch = observed["actions"][1]
+                if scenario == "crashed_with_avd":
+                    self.assertEqual(len(observed["actions"]), 1)
+                    launch = observed["actions"][0]
+                    expected_avd = "Small_Phone"
+                else:
+                    self.assertEqual(observed["actions"][0], "stop:1234")
+                    launch = observed["actions"][1]
+                    expected_avd = "Pixel_8_clean"
                 self.assertEqual(launch["window"], "Hidden")
-                self.assertEqual(launch["args"], ["-avd", "Pixel_8_clean", "-port", "5554", "-no-snapshot", "-no-window"])
+                self.assertEqual(
+                    launch["args"],
+                    ["-avd", expected_avd, "-port", "5554", "-feature", "-Vulkan", "-no-snapshot", "-no-audio", "-no-window"],
+                )

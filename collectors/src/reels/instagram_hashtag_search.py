@@ -15,9 +15,11 @@ from src.reels.android_reel_metrics import (
 )
 from src.reels.instagram_reels_browser import load_playwright, locate_browser_executable
 from src.reels.browser_runtime import safe_close
+from src.reels.process_lock import AtomicProcessLock
 
 
 GRAPHQL_SEARCH_CONNECTION = "xdt_api__v1__fbsearch__topsearch_connection"
+PROFILE_LOCK_WAIT_SECONDS = 5.0
 
 
 def _timestamp() -> str:
@@ -91,6 +93,10 @@ async def collect_python_exact_hashtag_count_stream(
     response_tasks: set[asyncio.Task[None]] = set()
     results: dict[str, int] = {}
 
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    profile_lock = AtomicProcessLock(profile_dir / ".instagram-profile.lock", wait_seconds=PROFILE_LOCK_WAIT_SECONDS)
+    if not profile_lock.acquire():
+        raise RuntimeError(f"Browser profile is in use by another collector: {profile_lock.path}")
     try:
         async_playwright = load_playwright()
         async with async_playwright() as runtime:
@@ -184,6 +190,12 @@ async def collect_python_exact_hashtag_count_stream(
                 await safe_close(context)
     except Exception as error:
         print(f"[PYTHON hashtag] -> unavailable ({error})")
+    finally:
+        if response_tasks:
+            for pending_task in list(response_tasks):
+                pending_task.cancel()
+            await asyncio.gather(*response_tasks, return_exceptions=True)
+        profile_lock.release()
     return results
 
 

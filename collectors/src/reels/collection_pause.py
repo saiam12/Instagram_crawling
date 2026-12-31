@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import re
 import sys
 import threading
 import time
@@ -11,24 +12,41 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 PAUSE_FILE = Path(__file__).resolve().parents[2] / "runtime" / ".collection-paused"
+INSTAGRAM_ROUTE_PATTERN = re.compile(r"^https?://(?:[\w-]+\.)*instagram\.com(?:/|$)", re.I)
+_PAUSE_CACHE_TTL_SECONDS = 0.25
+_pause_cache: tuple[Path | None, float, bool] = (None, 0.0, False)
 _input_lock = threading.Lock()
 _installed = False
 
 
 def is_paused() -> bool:
-    return PAUSE_FILE.exists()
+    global _pause_cache
+    now = time.monotonic()
+    cached_path, checked_at, cached_value = _pause_cache
+    if cached_path == PAUSE_FILE and (now - checked_at) < _PAUSE_CACHE_TTL_SECONDS:
+        return cached_value
+    exists = PAUSE_FILE.exists()
+    _pause_cache = (PAUSE_FILE, now, exists)
+    return exists
 
 
 def pause() -> None:
-    if not is_paused():
+    global _pause_cache
+    if not PAUSE_FILE.exists():
+        PAUSE_FILE.parent.mkdir(parents=True, exist_ok=True)
         PAUSE_FILE.touch()
+        _pause_cache = (PAUSE_FILE, time.monotonic(), True)
         print("\n[PAUSED] HTTP 429: 전체 수집 일시정지. 후속조치 후 resume + Enter로 재개합니다.", flush=True)
+    else:
+        _pause_cache = (PAUSE_FILE, time.monotonic(), True)
 
 
 def resume(command: str) -> bool:
+    global _pause_cache
     if command.strip().casefold() != "resume":
         return False
     PAUSE_FILE.unlink(missing_ok=True)
+    _pause_cache = (PAUSE_FILE, time.monotonic(), False)
     print("[RESUMED] 수집을 이어서 진행합니다.", flush=True)
     return True
 
@@ -141,7 +159,7 @@ async def install_context(context) -> None:
         else:
             await route.continue_()
 
-    await context.route("**/*", route_request)
+    await context.route(INSTAGRAM_ROUTE_PATTERN, route_request)
 
 
 def guarded(method):

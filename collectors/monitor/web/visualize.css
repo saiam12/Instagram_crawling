@@ -40,7 +40,8 @@
 .visual-chart-heading h2{font-size:15px}
 .visual-chart-heading p{font-size:11px;color:var(--muted)}
 .visual-chart-heading select{font-size:12px;padding:6px 10px}
-.visual-chart{min-height:250px}
+.visual-chart{min-height:250px;position:relative}
+.visual-scatter-canvas{position:absolute;left:0;top:26px;width:100%;height:auto;display:block}
 .visual-chart svg{display:block;width:100%;height:auto;min-height:180px;overflow:visible}
 .visual-gridline{stroke:var(--line);stroke-width:1}
 .visual-axis{fill:var(--muted);font:13px var(--sans)}
@@ -164,7 +165,7 @@
 .chart-width-handle:hover,.chart-width-handle:focus-visible{color:var(--primary);outline:2px solid var(--primary);outline-offset:0}
 .chart-width-handle::before{content:"";height:28px;border-left:2px solid var(--line)}
 #comparison-grid .comparison-card>.visual-chart{flex:1;min-height:0}
-#comparison-grid .comparison-card>.visual-chart svg{height:calc(100% - 26px);min-height:0}
+#comparison-grid .comparison-card>.visual-chart svg,#comparison-grid .comparison-card>.visual-chart .visual-scatter-canvas{height:calc(100% - 26px);min-height:0}
 .chart-height-handle{flex-shrink:0;height:24px;margin:8px -4px -12px;display:flex;align-items:center;justify-content:center;gap:8px;color:var(--muted);font-size:11px;cursor:ns-resize;touch-action:none;user-select:none;border-radius:4px}
 .chart-height-handle::before,.chart-height-handle::after{content:"";width:28px;border-top:2px solid var(--line)}
 .chart-height-handle:hover,.chart-height-handle:focus-visible{color:var(--primary);outline:2px solid var(--primary);outline-offset:2px}

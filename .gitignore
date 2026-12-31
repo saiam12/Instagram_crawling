@@ -4,6 +4,9 @@
 !.env.example
 !.env.sample
 !.env.template
+/api_keys/*
+!/api_keys/.env.example
+!/api_keys/README.md
 cookies.txt
 *.cookies.txt
 
@@ -41,6 +44,8 @@ browser_profile/
 # Collector data (including refresh/test data) and runtime state
 /collectors/data/
 /collectors/data_*/
+/collectors/collectors/
+**/collectors/data/
 /collectors/runtime/
 /collectors/logs/
 
